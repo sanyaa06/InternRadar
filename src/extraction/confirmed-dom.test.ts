@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import { extractLinkedInPost, resolveLinkedInPost } from './linkedin';
+import { extractLinkedInPost, isConfidentLinkedInPost, resolveLinkedInPost } from './linkedin';
 
 const confirmedFixture = `
 <main>
@@ -46,5 +46,22 @@ describe('confirmed LinkedIn DOM structure', () => {
       <section><span data-testid="expandable-text-box">Two</span><button aria-label="Open control menu for post by Two"></button></section></div></main>`;
     const text = document.querySelector<HTMLElement>('span[data-testid="expandable-text-box"]')!;
     expect(resolveLinkedInPost(text)).not.toBe(document.querySelector('#feed'));
+  });
+
+  it('allows inline attachment for a text-only confirmed individual post', () => {
+    document.body.innerHTML = `
+      <main><section><div><span data-testid="expandable-text-box">A startup is hiring an intern</span>
+      <a href="https://www.linkedin.com/posts/example-a-startup-activity-1">Permalink</a></div></section></main>`;
+    const text = document.querySelector<HTMLElement>('span[data-testid="expandable-text-box"]')!;
+    const post = resolveLinkedInPost(text);
+    expect(post).not.toBeNull();
+    expect(post && isConfidentLinkedInPost(post)).toBe(true);
+  });
+
+  it('does not mark a container with multiple confirmed post texts as confident', () => {
+    document.body.innerHTML = `
+      <main><div id="feed"><span data-testid="expandable-text-box">One</span><span data-testid="expandable-text-box">Two</span></div></main>`;
+    const feed = document.querySelector<HTMLElement>('#feed')!;
+    expect(isConfidentLinkedInPost(feed)).toBe(false);
   });
 });

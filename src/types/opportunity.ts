@@ -15,7 +15,8 @@ export interface OpportunityDraft {
   authorName?: string;
   authorProfileUrl?: string;
   companyName?: string;
-  originalUrl: string;
+  originalUrl?: string;
+  sourcePageUrl?: string;
   externalLinks?: string[];
   publishedAt?: string;
 }

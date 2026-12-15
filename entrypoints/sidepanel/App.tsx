@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark, Inbox, Radar as RadarIcon, Search, Sparkles, Trash2,
   Pencil, Plus, RefreshCw, CheckCircle2, AlertCircle,
@@ -6,6 +6,14 @@ import {
 import type { Opportunity, OpportunityType } from '@/src/types/opportunity';
 import { OPPORTUNITY_TYPES } from '@/src/types/opportunity';
 import { deleteOpportunity, getOpportunities, saveOpportunity, updateOpportunity } from '@/src/storage/opportunities';
+import {
+  createPickerActivationMessage,
+  createPickerCancellationMessage,
+  createSetPickerDebugMessage,
+  isLinkedInTab,
+  registerLinkedInSelectionListener,
+  type ActiveLinkedInTab,
+} from '@/src/utils/picker';
 
 type TabName = 'Radar' | 'Saved' | 'Tracker' | 'Inbox' | 'Insights';
 
@@ -21,7 +29,8 @@ interface SelectedDraft {
   authorName?: string;
   authorProfileUrl?: string;
   companyName?: string;
-  originalUrl: string;
+  originalUrl?: string;
+  sourcePageUrl?: string;
   externalLinks?: string[];
   publishedAt?: string;
 }
@@ -56,6 +65,9 @@ export default function App() {
   const [editing, setEditing] = useState<Opportunity | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>('checking');
   const [selectedPreview, setSelectedPreview] = useState<SelectedDraft | null>(null);
+  const [pickerActive, setPickerActive] = useState(false);
+  const [debugMode, setDebugMode] = useState(false);
+  const activeLinkedInTabId = useRef<number | null>(null);
 
   const refresh = async () => {
     setLoading(true);
@@ -81,44 +93,186 @@ export default function App() {
   const refreshSelectedPreview = async (tabId: number): Promise<void> => {
     try {
       const response = await browser.tabs.sendMessage(tabId, { type: 'GET_SELECTED_POST_PREVIEW' }) as ExtractionResponse;
-      setSelectedPreview(response.ok ? response.draft : null);
+      setSelectedPreview(response.draft);
+      if (!response.ok) {
+        setError(response.reason ?? 'The selected LinkedIn post could not be previewed.');
+      } else {
+        setError('');
+        setStatus('Post selected.');
+      }
     } catch {
       setSelectedPreview(null);
+      setError('Could not refresh the selected LinkedIn post preview.');
     }
   };
 
   const refreshConnectionStatus = async (): Promise<void> => {
     setConnectionState('checking');
     try {
-      const [activeTab] = await browser.tabs.query({ active: true, currentWindow: true });
-      let isLinkedIn = false;
-      if (activeTab?.url) {
-        try {
-          const host = new URL(activeTab.url).hostname;
-          isLinkedIn = host === 'linkedin.com' || host.endsWith('.linkedin.com');
-        } catch {
-          isLinkedIn = false;
-        }
-      }
-      if (!activeTab?.id || !isLinkedIn) {
+      const [activeTab] = await browser.tabs.query({ active: true, currentWindow: true }) as ActiveLinkedInTab[];
+      if (!isLinkedInTab(activeTab)) {
+        activeLinkedInTabId.current = null;
+        setPickerActive(false);
+        setSelectedPreview(null);
         setConnectionState('not-linkedin');
         return;
       }
+      activeLinkedInTabId.current = activeTab.id;
       setConnectionState(await pingLinkedInTab(activeTab.id) ? 'connected' : 'disconnected');
     } catch {
+      activeLinkedInTabId.current = null;
       setConnectionState('disconnected');
+    }
+  };
+
+  const cancelPicker = async (notifyContent = true): Promise<void> => {
+    const tabId = activeLinkedInTabId.current;
+    if (notifyContent && tabId !== null) {
+      try {
+        await browser.tabs.sendMessage(tabId, createPickerCancellationMessage());
+      } catch {
+        // The tab may already be closed or navigated away.
+      }
+    }
+    setPickerActive(false);
+    setSelectedPreview(null);
+  };
+
+  const startPicker = async (): Promise<void> => {
+    setStatus('');
+    setError('');
+    setConnectionState('checking');
+
+    let activeTab: ActiveLinkedInTab | undefined;
+    try {
+      [activeTab] = await browser.tabs.query({ active: true, currentWindow: true }) as ActiveLinkedInTab[];
+    } catch {
+      setConnectionState('disconnected');
+      setError('Could not access the active tab.');
+      return;
+    }
+
+    if (!isLinkedInTab(activeTab)) {
+      activeLinkedInTabId.current = null;
+      setPickerActive(false);
+      setConnectionState('not-linkedin');
+      setError('Open a LinkedIn feed, post, search, or job page first.');
+      return;
+    }
+
+    activeLinkedInTabId.current = activeTab.id;
+    setSelectedPreview(null);
+
+    let connected = await pingLinkedInTab(activeTab.id);
+    if (!connected) {
+      try {
+        const reinjection = await browser.runtime.sendMessage({
+          type: 'REINJECT_LINKEDIN_CONTENT',
+          tabId: activeTab.id,
+        }) as { ok?: boolean; reason?: string };
+        if (!reinjection?.ok) {
+          setConnectionState('disconnected');
+          setError(reinjection?.reason
+            ? `LinkedIn connection unavailable: ${reinjection.reason}`
+            : 'LinkedIn connection unavailable. Reload the LinkedIn page, then try again.');
+          return;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 150));
+        connected = await pingLinkedInTab(activeTab.id);
+      } catch {
+        setConnectionState('disconnected');
+        setError('LinkedIn connection unavailable. Reload the LinkedIn page, then try again.');
+        return;
+      }
+    }
+
+    if (!connected) {
+      setPickerActive(false);
+      setConnectionState('disconnected');
+      setError('LinkedIn is not ready yet. Reload the page and retry Pick a post.');
+      return;
+    }
+
+    try {
+      await browser.tabs.sendMessage(activeTab.id, createSetPickerDebugMessage(debugMode));
+      const response = await browser.tabs.sendMessage(activeTab.id, createPickerActivationMessage()) as { ok?: boolean; ready?: boolean };
+      if (!response?.ok || !response?.ready) {
+        setPickerActive(false);
+        setConnectionState('disconnected');
+        setError('LinkedIn did not accept picker activation. Reload the page and try again.');
+        return;
+      }
+      setConnectionState('connected');
+      setPickerActive(true);
+      setStatus('Selection mode active. Choose a LinkedIn post.');
+    } catch {
+      setPickerActive(false);
+      setConnectionState('disconnected');
+      setError('Could not activate the LinkedIn post picker. Reload the page and try again.');
     }
   };
 
   useEffect(() => {
     void refresh();
     void refreshConnectionStatus();
-    const onChanged = (changes: Record<string, { newValue?: unknown }>) => {
+
+    const onStorageChanged = (changes: Record<string, { newValue?: unknown }>) => {
       if (changes.internradar_opportunities) void refresh();
     };
-    browser.storage.onChanged.addListener(onChanged);
-    return () => browser.storage.onChanged.removeListener(onChanged);
-  }, []);
+
+    const onActivated = (activeInfo: { tabId: number }) => {
+      const previousTabId = activeLinkedInTabId.current;
+      if (previousTabId !== null && previousTabId !== activeInfo.tabId) {
+        void cancelPicker(false);
+        activeLinkedInTabId.current = null;
+        setSelectedPreview(null);
+      }
+      void refreshConnectionStatus();
+    };
+
+    const onUpdated = (tabId: number) => {
+      if (activeLinkedInTabId.current === tabId) void refreshConnectionStatus();
+    };
+
+    const onRemoved = (tabId: number) => {
+      if (activeLinkedInTabId.current === tabId) {
+        activeLinkedInTabId.current = null;
+        setPickerActive(false);
+        setSelectedPreview(null);
+        setConnectionState('not-linkedin');
+      }
+    };
+
+    browser.storage.onChanged.addListener(onStorageChanged);
+    browser.tabs.onActivated.addListener(onActivated);
+    browser.tabs.onUpdated.addListener(onUpdated);
+    browser.tabs.onRemoved.addListener(onRemoved);
+
+    const removeSelectionListener = registerLinkedInSelectionListener(
+      browser.runtime.onMessage as unknown as Parameters<typeof registerLinkedInSelectionListener>[0],
+      () => activeLinkedInTabId.current,
+      {
+        onSelected: () => {
+          const tabId = activeLinkedInTabId.current;
+          setPickerActive(false);
+          if (tabId !== null) void refreshSelectedPreview(tabId);
+        },
+        onCancelled: () => {
+          setPickerActive(false);
+          setSelectedPreview(null);
+          setStatus('Selection cancelled.');
+        },
+      },
+    );
+
+    return () => {
+      browser.storage.onChanged.removeListener(onStorageChanged);
+      browser.tabs.onActivated.removeListener(onActivated);
+      browser.tabs.onUpdated.removeListener(onUpdated);
+      browser.tabs.onRemoved.removeListener(onRemoved);
+      removeSelectionListener();
+    };
+  }, [debugMode]);
 
   const filtered = useMemo(() => opportunities.filter((item) => {
     const matchesType = filter === 'All' || item.category === filter;
@@ -137,6 +291,13 @@ export default function App() {
     } catch {
       setConnectionState('disconnected');
       setError('Could not access the active tab. Return to Chrome and try again.');
+      return;
+    }
+
+    if (activeLinkedInTabId.current !== null && activeTab?.id !== activeLinkedInTabId.current) {
+      setSelectedPreview(null);
+      setPickerActive(false);
+      setError('The active tab changed. Pick a LinkedIn post again.');
       return;
     }
 
@@ -197,7 +358,12 @@ export default function App() {
         return;
       }
       setSelectedPreview(response.draft);
-      const result = await saveOpportunity(response.draft);
+      const draftToSave = {
+        ...response.draft,
+        originalUrl: selectedPreview?.originalUrl?.trim() || response.draft.originalUrl,
+      };
+      setSelectedPreview(draftToSave);
+      const result = await saveOpportunity(draftToSave);
       setStatus(result.duplicate ? 'This post is already saved.' : 'Post saved to Saved.');
       await refresh();
     } catch {
@@ -208,15 +374,15 @@ export default function App() {
 
   const saveManual = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!draft.text.trim() || !draft.originalUrl.trim()) {
-      setError('Post text and original post URL are required.');
+    if (!draft.text.trim()) {
+      setError('Post text is required.');
       return;
     }
     const result = await saveOpportunity({
       text: draft.text.trim(),
       authorName: draft.authorName?.trim() || undefined,
       companyName: draft.companyName?.trim() || undefined,
-      originalUrl: draft.originalUrl.trim(),
+      originalUrl: draft.originalUrl.trim() || undefined,
     });
     setStatus(result.duplicate ? 'This post is already saved.' : 'Manual capture saved.');
     setManualOpen(false);
@@ -261,13 +427,39 @@ export default function App() {
                   {selectedPreview.companyName && <span>{selectedPreview.companyName}</span>}
                 </div>
                 <p>{selectedPreview.text}</p>
-                {!selectedPreview.originalUrl && <span className="missing-meta">Permalink unavailable</span>}
+                {!selectedPreview.originalUrl && (
+                  <label className="missing-permalink-input">Post permalink (optional)
+                    <input
+                      type="url"
+                      placeholder="https://www.linkedin.com/feed/update/urn:li:activity:..."
+                      value={selectedPreview.originalUrl ?? ''}
+                      onChange={(event) => setSelectedPreview({
+                        ...selectedPreview,
+                        originalUrl: event.target.value.trim() || undefined,
+                      })}
+                    />
+                  </label>
+                )}
               </div>
             ) : (
               <div className="selection-instruction">Click a LinkedIn post to select it, or use the post's "Save to InternRadar" button.</div>
             )}
-            <button className="primary-button" onClick={() => void captureCurrentPost()}><Plus size={17} />Capture current post</button>
+            <button className="primary-button" onClick={() => void captureCurrentPost()} disabled={!selectedPreview}><Plus size={17} />Save opportunity</button>
             <button className="secondary-button" onClick={() => { setDraft(EMPTY_DRAFT); setManualOpen(true); }}>Manual capture</button>
+            <button className="primary-button" onClick={() => void startPicker()}><RadarIcon size={17} />Pick a post</button>
+            {pickerActive && (
+              <div className="selection-instruction">
+                <strong>Selection mode active</strong>
+                <p>Hover and click one LinkedIn post. Press Escape or cancel below.</p>
+                <button className="secondary-button" onClick={() => void cancelPicker()}>Cancel selection</button>
+              </div>
+            )}
+            <label className="debug-toggle"><input type="checkbox" checked={debugMode} onChange={(event) => {
+              const enabled = event.target.checked;
+              setDebugMode(enabled);
+              const tabId = activeLinkedInTabId.current;
+              if (tabId !== null) void browser.tabs.sendMessage(tabId, createSetPickerDebugMessage(enabled));
+            }} />Debug diagnostics</label>
 
             <div className="section-heading"><h3>Recently captured</h3><span>{opportunities.length}</span></div>
             {loading ? <div className="loading">Loading opportunities…</div> : opportunities.length === 0 ? (
@@ -322,7 +514,7 @@ export default function App() {
             <label>Post text<textarea required rows={5} value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })} /></label>
             <label>Author name (optional)<input value={draft.authorName ?? ''} onChange={(event) => setDraft({ ...draft, authorName: event.target.value })} /></label>
             <label>Company name (optional)<input value={draft.companyName ?? ''} onChange={(event) => setDraft({ ...draft, companyName: event.target.value })} /></label>
-            <label>Original post URL<input required type="url" value={draft.originalUrl} onChange={(event) => setDraft({ ...draft, originalUrl: event.target.value })} /></label>
+            <label>Post permalink (optional)<input type="url" value={draft.originalUrl} onChange={(event) => setDraft({ ...draft, originalUrl: event.target.value })} /></label>
             <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setManualOpen(false)}>Cancel</button><button className="primary-button" type="submit">Save capture</button></div>
           </form>
         </div>
@@ -335,6 +527,7 @@ export default function App() {
             <label>Post text<textarea required rows={5} value={editing.text} onChange={(event) => setEditing({ ...editing, text: event.target.value })} /></label>
             <label>Author name<input value={editing.authorName ?? ''} onChange={(event) => setEditing({ ...editing, authorName: event.target.value || undefined })} /></label>
             <label>Company name<input value={editing.companyName ?? ''} onChange={(event) => setEditing({ ...editing, companyName: event.target.value || undefined })} /></label>
+            <label>Post permalink (optional)<input type="url" value={editing.originalUrl ?? ''} onChange={(event) => setEditing({ ...editing, originalUrl: event.target.value.trim() || undefined })} /></label>
             <label>Classification<select value={editing.category} onChange={(event) => setEditing({ ...editing, category: event.target.value as OpportunityType })}><option value={editing.category}>{editing.category}</option></select></label>
             <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setEditing(null)}>Cancel</button><button className="primary-button" type="submit">Save changes</button></div>
           </form>

@@ -22,4 +22,19 @@ describe('duplicate detection', () => {
       { originalUrl: 'https://linkedin.com/posts/two', contentHash: contentHash('we are hiring join our team') },
     )).toBe(true);
   });
+
+  it('detects duplicate content when both records lack permalinks', () => {
+    const hash = contentHash('We are hiring an engineering intern');
+    expect(isDuplicate(
+      [{ contentHash: hash }],
+      { contentHash: hash },
+    )).toBe(true);
+  });
+
+  it('does not compare missing URLs as duplicate URLs', () => {
+    expect(isDuplicate(
+      [{ contentHash: 'aaa' }],
+      { contentHash: 'bbb' },
+    )).toBe(false);
+  });
 });

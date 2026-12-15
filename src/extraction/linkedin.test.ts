@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it } from 'vitest';
-import { extractLinkedInPost, findLinkedInPost } from './linkedin';
+import { extractLinkedInPost, findLinkedInPost, resolveLinkedInPost } from './linkedin';
 
 const feedFixture = `
 <div class="scaffold-layout__main">
@@ -51,7 +51,7 @@ describe('LinkedIn extraction', () => {
     const post = document.querySelector<HTMLElement>('[role="article"]')!;
     const draft = extractLinkedInPost(post);
 
-    expect(draft.originalUrl).toBe('');
+    expect(draft.originalUrl).toBeUndefined();
   });
 
   it('selects the clicked post instead of another post', () => {
@@ -73,5 +73,50 @@ describe('LinkedIn extraction', () => {
     document.body.innerHTML = `
       <main><article role="article" data-urn="urn:li:activity:9"><span class="commentary">Individual post</span><a href="https://www.linkedin.com/in/person/"></a></article></main>`;
     expect(findLinkedInPost()).not.toBeNull();
+  });
+
+  it('extracts author metadata from a complete post header', () => {
+    document.body.innerHTML = `
+      <article role="article">
+        <div class="update-components-actor">
+          <a href="https://www.linkedin.com/in/alex-rivera/"><span class="update-components-actor__name">Alex Rivera</span></a>
+        </div>
+        <button aria-label="Open control menu for post by Alex Rivera"></button>
+        <span data-testid="expandable-text-box">We are hiring a summer intern</span>
+      </article>`;
+    const text = document.querySelector<HTMLElement>('span[data-testid="expandable-text-box"]')!;
+    const post = resolveLinkedInPost(text)!;
+    const draft = extractLinkedInPost(post);
+
+    expect(draft.authorName).toBe('Alex Rivera');
+    expect(draft.authorProfileUrl).toBe('https://www.linkedin.com/in/alex-rivera/');
+  });
+
+  it('returns no individual permalink when no valid activity identifier exists', () => {
+    window.history.replaceState({}, '', '/feed/');
+    document.body.innerHTML = `
+      <article role="article">
+        <button aria-label="Open control menu for post by Sam Lee"></button>
+        <span data-testid="expandable-text-box">A startup role is open</span>
+      </article>`;
+    const text = document.querySelector<HTMLElement>('span[data-testid="expandable-text-box"]')!;
+    const post = resolveLinkedInPost(text)!;
+    const draft = extractLinkedInPost(post);
+
+    expect(draft.originalUrl).toBeUndefined();
+    expect(draft.sourcePageUrl).toBeUndefined();
+  });
+
+  it('returns a canonical activity permalink from an activity URN', () => {
+    document.body.innerHTML = `
+      <div data-urn="urn:li:activity:987654">
+        <button aria-label="Open control menu for post by Sam Lee"></button>
+        <span data-testid="expandable-text-box">Hiring a product intern</span>
+      </div>`;
+    const text = document.querySelector<HTMLElement>('span[data-testid="expandable-text-box"]')!;
+    const post = resolveLinkedInPost(text)!;
+    expect(extractLinkedInPost(post).originalUrl).toBe(
+      'https://www.linkedin.com/feed/update/urn:li:activity:987654/',
+    );
   });
 });

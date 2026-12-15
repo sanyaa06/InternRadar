@@ -31,11 +31,16 @@ export function contentHash(text: string): string {
 }
 
 export function isDuplicate(
-  existing: readonly { originalUrl: string; contentHash: string }[],
-  candidate: { originalUrl: string; contentHash: string },
+  existing: readonly { originalUrl?: string; contentHash: string }[],
+  candidate: { originalUrl?: string; contentHash: string },
 ): boolean {
-  const url = normalizePostUrl(candidate.originalUrl);
-  return existing.some((item) =>
-    normalizePostUrl(item.originalUrl) === url || item.contentHash === candidate.contentHash,
-  );
+  const candidateUrl = candidate.originalUrl?.trim()
+    ? normalizePostUrl(candidate.originalUrl)
+    : '';
+
+  return existing.some((item) => {
+    if (item.contentHash === candidate.contentHash) return true;
+    if (!candidateUrl || !item.originalUrl?.trim()) return false;
+    return normalizePostUrl(item.originalUrl) === candidateUrl;
+  });
 }

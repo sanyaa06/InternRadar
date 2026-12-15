@@ -1,6 +1,6 @@
-import type { Opportunity, OpportunityDraft, SaveResult } from '@/src/types/opportunity';
-import { classifyOpportunity } from '@/src/utils/classify';
-import { contentHash, isDuplicate, normalizePostUrl } from '@/src/utils/duplicates';
+import type { Opportunity, OpportunityDraft, SaveResult } from '../types/opportunity';
+import { classifyOpportunity } from '../utils/classify';
+import { contentHash, isDuplicate, normalizePostUrl } from '../utils/duplicates';
 
 const STORAGE_KEY = 'internradar_opportunities';
 
@@ -13,7 +13,9 @@ export async function getOpportunities(): Promise<Opportunity[]> {
 export async function saveOpportunity(draft: OpportunityDraft): Promise<SaveResult> {
   const existing = await getOpportunities();
   const capturedAt = new Date().toISOString();
-  const originalUrl = normalizePostUrl(draft.originalUrl);
+  const originalUrl = draft.originalUrl?.trim()
+    ? normalizePostUrl(draft.originalUrl)
+    : undefined;
   const hash = contentHash(draft.text);
 
   if (isDuplicate(existing, { originalUrl, contentHash: hash })) {
