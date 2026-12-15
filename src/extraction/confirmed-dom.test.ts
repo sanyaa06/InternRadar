@@ -1,0 +1,50 @@
+// @vitest-environment jsdom
+
+import { beforeEach, describe, expect, it } from 'vitest';
+import { extractLinkedInPost, resolveLinkedInPost } from './linkedin';
+
+const confirmedFixture = `
+<main>
+  <section>
+    <div class="unobfuscated-layout-wrapper">
+      <div>
+        <button aria-label="Open control menu for post by Priya Shah"></button>
+        <span data-testid="expandable-text-box">Building our new team\nWe are hiring a startup intern\nApply for the summer cohort</span>
+        <a href="https://www.linkedin.com/posts/priya-shah_startup-intern-activity-789">View post</a>
+        <a href="https://jobs.example.org/intern">Apply here</a>
+      </div>
+    </div>
+  </section>
+</main>`;
+
+describe('confirmed LinkedIn DOM structure', () => {
+  beforeEach(() => {
+    document.body.innerHTML = confirmedFixture;
+  });
+
+  it('resolves the smallest container from the text anchor', () => {
+    const text = document.querySelector<HTMLElement>('span[data-testid="expandable-text-box"]')!;
+    const post = resolveLinkedInPost(text);
+    expect(post).not.toBeNull();
+    expect(post?.querySelectorAll('span[data-testid="expandable-text-box"]')).toHaveLength(1);
+  });
+
+  it('extracts line breaks and author fallback from the control menu', () => {
+    const text = document.querySelector<HTMLElement>('span[data-testid="expandable-text-box"]')!;
+    const post = resolveLinkedInPost(text)!;
+    const draft = extractLinkedInPost(post);
+
+    expect(draft.text).toContain('Building our new team\nWe are hiring');
+    expect(draft.authorName).toBe('Priya Shah');
+    expect(draft.originalUrl).toContain('/posts/priya-shah_startup-intern-activity-789');
+    expect(draft.externalLinks).toContain('https://jobs.example.org/intern');
+  });
+
+  it('rejects containers containing more than one independent post', () => {
+    document.body.innerHTML = `
+      <main><div id="feed"><section><span data-testid="expandable-text-box">One</span><button aria-label="Open control menu for post by One"></button></section>
+      <section><span data-testid="expandable-text-box">Two</span><button aria-label="Open control menu for post by Two"></button></section></div></main>`;
+    const text = document.querySelector<HTMLElement>('span[data-testid="expandable-text-box"]')!;
+    expect(resolveLinkedInPost(text)).not.toBe(document.querySelector('#feed'));
+  });
+});

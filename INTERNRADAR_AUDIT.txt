@@ -1,0 +1,785 @@
+INTERNRADAR COMPREHENSIVE READ-ONLY CODEBASE AUDIT
+Date: 2026-12-15
+
+EXECUTIVE SUMMARY
+InternRadar is a small Chrome MV3 side-panel extension implementing local LinkedIn post capture, rule-based classification, duplicate detection, and basic saved-opportunity CRUD. It does not contain a backend or application-tracking, Gmail, OAuth, AI/LLM, notifications, or scheduled-task system.
+
+The repository is currently usable in source and passes compilation, unit tests, and production build, but LinkedIn behavior has not been browser-tested. The main confirmed functional defect is that the explicit post-picker mode is implemented in the content script but is never activated by the side panel.
+
+
+1. PROJECT OVERVIEW
+
+Source tree:
+.
+├── package.json
+├── package-lock.json
+├── README.md
+├── postcss.config.js
+├── tailwind.config.js
+├── tsconfig.json
+├── wxt.config.ts
+├── assets/
+│   └── react.svg
+├── public/
+│   ├── icon/
+│   └── internradar-radar.svg
+├── entrypoints/
+│   ├── background.ts
+│   ├── content.ts
+│   └── sidepanel/
+│       ├── App.tsx
+│       ├── index.html
+│       ├── main.tsx
+│       └── style.css
+└── src/
+    ├── extraction/
+    │   ├── linkedin.ts
+    │   ├── linkedin.test.ts
+    │   └── confirmed-dom.test.ts
+    ├── storage/
+    │   └── opportunities.ts
+    ├── types/
+    │   └── opportunity.ts
+    └── utils/
+        ├── classify.ts
+        ├── classify.test.ts
+        ├── duplicates.ts
+        └── duplicates.test.ts
+
+Generated directories and dependencies excluded: .output/, .wxt/, node_modules/, and Git internals.
+
+TECHNOLOGY STACK
+Declared dependencies:
+- React ^19.2.4
+- React DOM ^19.2.4
+- WXT ^0.21.3
+- TypeScript ^5.9.3
+- Vitest ^5.1.2
+- Tailwind CSS ^3.4.19
+- Lucide React ^1.91.0
+- jsdom ^29.1.1
+
+Installed direct versions:
+- React 19.3.1
+- React DOM 19.3.1
+- WXT 0.21.5
+- TypeScript 5.9.3
+- Vitest 5.1.2
+- Tailwind 3.4.19
+- Lucide React 1.91.0
+
+GIT STATE
+- No commits exist on main.
+- Every project file is currently untracked.
+- No baseline exists for identifying pre-existing versus newly modified files.
+- Verification created ignored .output/ and .wxt/ directories but did not modify tracked source.
+
+IMPLEMENTED FEATURES
+- Chrome MV3 side panel.
+- LinkedIn content-script extraction code.
+- Inline Save to InternRadar button.
+- Manual capture modal.
+- Local opportunity storage.
+- Opportunity categorization.
+- URL/content duplicate detection.
+- Radar and Saved React views.
+- Saved opportunity search and category filtering.
+- Edit and delete actions.
+
+PLANNED OR PLACEHOLDER FEATURES
+- Tracker tab.
+- Inbox tab.
+- Insights tab.
+- Gmail monitoring.
+- External AI APIs.
+- Authentication.
+- Backend/database.
+- Automated scrolling.
+- Bulk scraping.
+- Automated messaging.
+
+
+2. CHROME EXTENSION ARCHITECTURE
+
+WXT CONFIGURATION
+wxt.config.ts defines:
+- @wxt-dev/module-react.
+- Extension name and description.
+- Storage, sidePanel, activeTab, and scripting permissions.
+- LinkedIn host permissions.
+- Toolbar action behavior.
+- sidepanel.html as the side-panel page.
+
+GENERATED MANIFEST V3
+The build generated .output/chrome-mv3/manifest.json with:
+- manifest_version: 3
+- name: InternRadar
+- permissions: storage, sidePanel, activeTab, scripting
+- host_permissions:
+  - https://www.linkedin.com/*
+  - https://linkedin.com/*
+- background service worker: background.js
+- side_panel.default_path: sidepanel.html
+- content script matches:
+  - https://www.linkedin.com/feed/*
+  - https://www.linkedin.com/in/*
+  - https://www.linkedin.com/jobs/*
+  - https://www.linkedin.com/posts/*
+  - https://www.linkedin.com/search/*
+- run_at: document_idle
+
+BACKGROUND SERVICE WORKER
+entrypoints/background.ts:
+- Calls chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).
+- Re-enables action behavior after installation.
+- Handles SAVE_OPPORTUNITY using saveOpportunity().
+- Handles REINJECT_LINKEDIN_CONTENT using chrome.scripting.executeScript().
+
+Relevant code:
+browser.runtime.onMessage.addListener((message: unknown) => {
+  if (isCaptureMessage(message)) {
+    return saveOpportunity(message.draft);
+  }
+  if (isReinjectMessage(message)) {
+    return chrome.scripting.executeScript({
+      target: { tabId: message.tabId },
+      files: ['/content-scripts/content.js'],
+    });
+  }
+  return false;
+});
+
+CONTENT SCRIPT
+entrypoints/content.ts:
+- Injected automatically by the MV3 manifest on LinkedIn routes.
+- Initializes once using window.__internradarContentReady.
+- Resolves and highlights posts.
+- Attaches inline capture buttons.
+- Responds to PING_LINKEDIN_CONTENT.
+- Responds to ACTIVATE_POST_PICKER.
+- Responds to GET_SELECTED_POST_PREVIEW.
+- Responds to EXTRACT_LINKEDIN_POST.
+- Observes dynamic document mutations.
+
+SIDE PANEL
+entrypoints/sidepanel/main.tsx mounts the React App from App.tsx.
+App.tsx owns:
+- Tab state.
+- Opportunity state.
+- Search/filter state.
+- Loading/error/status state.
+- Connection status.
+- Manual-capture modal.
+- Edit modal.
+- Selected-post preview.
+
+MESSAGE PASSING
+Source | Message | Destination | Purpose
+Side panel -> LinkedIn tab | PING_LINKEDIN_CONTENT | Content script | Check readiness
+Side panel -> Background | REINJECT_LINKEDIN_CONTENT | Background | Reinject content script
+Side panel -> LinkedIn tab | EXTRACT_LINKEDIN_POST | Content script | Extract selected post
+Side panel -> LinkedIn tab | GET_SELECTED_POST_PREVIEW | Content script | Preview extraction
+Content script -> Runtime | LINKEDIN_POST_SELECTED | No runtime listener | Selection notification
+Inline button -> Runtime | SAVE_OPPORTUNITY | Background | Save directly
+
+Notable: the side panel does not send ACTIVATE_POST_PICKER and does not call findLinkedInPost().
+
+EXTENSION INITIALIZATION AND LIFECYCLE
+- Installation enables opening the side panel on toolbar action.
+- Side panel mount refreshes opportunities and connection status.
+- storage.onChanged refreshes opportunity state.
+- Content script initializes at document_idle.
+- MutationObserver attaches capture controls after DOM updates.
+
+
+3. LINKEDIN INTEGRATION
+
+CONTENT-SCRIPT INJECTION
+Automatic injection is declared through WXT-generated manifest matches. If the ping fails, the side panel sends REINJECT_LINKEDIN_CONTENT to the background worker. The background executes /content-scripts/content.js in the active tab.
+
+CONFIRMED LIVE SELECTORS USED
+Both live selectors referenced in the request are actually used:
+
+1. [data-testid="expandable-text-box"]
+Used as:
+- POST text extraction.
+- Post resolution anchor.
+- Post discovery.
+- Inline-button discovery.
+- Debug counts.
+
+2. button[aria-label^="Open control menu for post by"]
+Used as:
+- Post resolution anchor.
+- Author fallback label source.
+- Post discovery.
+- Inline-button discovery.
+- Debug counts.
+
+Representative code:
+const CONFIRMED_POST_TEXT_SELECTOR = 'span[data-testid="expandable-text-box"]';
+const CONFIRMED_CONTROL_MENU_SELECTOR =
+  'button[aria-label^="Open control menu for post by"]';
+
+POST DISCOVERY
+POST_SELECTOR is defined in src/extraction/linkedin.ts but is not used by runtime code. Runtime discovery instead searches the two confirmed selectors and resolves containers around them.
+
+INDIVIDUAL POST RESOLUTION
+Relevant function: resolveLinkedInPost(target) in src/extraction/linkedin.ts.
+
+Algorithm:
+1. Reject advertisement descendants.
+2. Find the nearest text-box or control-menu anchor.
+3. Walk upward through parents.
+4. Reject structural NAV, MAIN, BODY, and HTML boundaries.
+5. Return a parent when it contains exactly one text anchor and exactly one menu or data-URN/role marker.
+6. Otherwise return null.
+
+Relevant implementation:
+let anchor: Element | null = target.closest(CONFIRMED_POST_TEXT_SELECTOR);
+if (!anchor) anchor = target.closest(CONFIRMED_CONTROL_MENU_SELECTOR);
+
+while (parent) {
+  if (isAdvertisement(parent)) return null;
+  const textCount = parent.querySelectorAll(CONFIRMED_POST_TEXT_SELECTOR).length;
+  const menuCount = parent.querySelectorAll(CONFIRMED_CONTROL_MENU_SELECTOR).length;
+  const isActivity = Boolean(parent.matches(
+    '[data-urn^="urn:li:activity:"], ' +
+    '[data-urn^="urn:li:ugcPost:"], ' +
+    '[data-urn^="urn:li:share:"], ' +
+    '[role="article"]'
+ ));
+  if (textCount === 1 && (menuCount === 1 || isActivity)) {
+    return parent;
+  }
+  parent = parent.parentElement;
+}
+
+Semantic fallback:
+- target.closest('[data-urn], [role="article"], article')
+- A semantic post is returned only if it has no nested post/article/data-URN elements.
+
+POST SELECTION AND HIGHLIGHTING
+The content script defines selectPost(post):
+- Removes an old solid outline.
+- Sets the selected post's outline to 2px solid #b9d96b.
+- Sets outlineOffset to 3px.
+- Sends LINKEDIN_POST_SELECTED.
+
+Relevant code:
+post.style.outline = '2px solid #b9d96b';
+post.style.outlineOffset = '3px';
+void browser.runtime.sendMessage({ type: 'LINKEDIN_POST_SELECTED' });
+
+Normal document clicks do not select a post unless __internradarPickerActive is true.
+
+INLINE SAVE BUTTON
+attachCaptureButtons() in entrypoints/content.ts:
+1. Finds both confirmed selectors.
+2. Resolves each anchor to a post.
+3. Adds posts to a Set.
+4. Skips advertisements and hidden posts.
+5. Requires an action bar or [data-urn].
+6. Marks the post with dataset.internradarCaptureAttached.
+7. Appends a button to the post.
+8. On click, calls selectPost(post), extracts the post, and sends SAVE_OPPORTUNITY.
+
+Button code:
+const button = document.createElement('button');
+button.type = 'button';
+button.textContent = 'Save to InternRadar';
+button.setAttribute('aria-label', 'Save this LinkedIn post to InternRadar');
+
+EXPLICIT PICKER MODE
+The content script implements:
+- ACTIVATE_POST_PICKER message handler.
+- Mouse-over dashed highlight.
+- Click selection in capture mode.
+- Escape cancellation.
+
+It does not have a sender in the side panel. Therefore the picker is unreachable through the current UI.
+
+Dynamic DOM handling:
+- MutationObserver observes document.body.
+- Debounces attachCaptureButtons() for 180 ms.
+- Runs on every childList mutation.
+- Is never explicitly disconnected.
+
+POST EXTRACTION
+extractLinkedInPost(post) in src/extraction/linkedin.ts:
+- Takes text from span[data-testid="expandable-text-box"] if present.
+- Falls back to commentary/text selectors.
+- Finds author profile anchors.
+- Parses the control-menu author label.
+- Finds company anchors and company-name selectors.
+- Searches post permalinks.
+- Finds external anchor/text URLs.
+- Reads time[datetime] or a posted-time selector.
+
+AUTHOR EXTRACTION
+1. a[href*="/in/"] author anchor.
+2. Inner [class*="name"] text.
+3. Control menu label parsed with /Open control menu for post by (.+)$/i.
+4. Actor name fallback selectors.
+
+COMPANY EXTRACTION
+1. a[href*="/company/"].
+2. [class*="company-name"] fallback.
+3. [data-test-company-name] fallback.
+
+PERMALINK EXTRACTION
+Selectors:
+- a[href*="/posts/"]
+- a[href*="/feed/update/"]
+- a[href*="?activity="]
+
+Search URLs and feed roots are rejected by normalized checks.
+
+APPLICATION/EXTERNAL LINK EXTRACTION
+Combines:
+- External anchors within the post.
+- HTTP(S) URLs found in extracted text.
+- Excludes LinkedIn hostnames.
+- Removes duplicate URLs.
+
+MANUAL FALLBACK
+The side panel manual modal requires:
+- Post text.
+- Original URL.
+- Optional author.
+- Optional company.
+
+WHY INDIVIDUAL CLICKS MAY FAIL
+Confirmed bugs:
+1. The side panel never sends ACTIVATE_POST_PICKER.
+2. Normal document clicks ignore target clicks unless picker mode is active.
+3. The content script never calls findLinkedInPost() for normal UI selection.
+4. LINKEDIN_POST_SELECTED is sent but has no listener.
+
+Possible causes:
+1. Neither live confirmed anchor is present in the exact markup.
+2. Post containers contain multiple text/menu anchors.
+3. The text anchor exists without a menu or data-URN.
+4. Control-menu label wording has changed.
+5. Semantic fallback finds nested posts and rejects the container.
+6. A sponsored wrapper is matched and rejected as advertisement.
+7. offsetParent === null rejects a valid container.
+8. A post is re-rendered after selection, causing stale-node state.
+
+
+4. END-TO-END DATA FLOW
+
+OPENING THE EXTENSION
+1. Chrome action calls chrome.sidePanel.setPanelBehavior(...).
+2. main.tsx mounts App.
+3. App useEffect calls refresh() and refreshConnectionStatus().
+4. browser.storage.onChanged listener refreshes opportunity state.
+
+CONNECTING TO LINKEDIN
+1. refreshConnectionStatus() queries active tab.
+2. Validates LinkedIn hostname.
+3. Sends PING_LINKEDIN_CONTENT.
+4. If ping fails, captureCurrentPost() may send REINJECT_LINKEDIN_CONTENT.
+5. Background executes the content script.
+6. Fixed 150 ms delay is used before pinging again.
+
+SELECTING A POST
+Reachable current UI path:
+- Inline Save button calls selectPost(post).
+- No UI path activates the coded explicit picker.
+- Normal post clicking cannot select in the current UI.
+
+CAPTURING A POST
+1. captureCurrentPost() verifies active tab and LinkedIn host.
+2. Pings or reinjects content script.
+3. Sends EXTRACT_LINKEDIN_POST.
+4. Content script validates text and originalUrl.
+5. Side panel receives draft or structured failure.
+6. Side panel calls saveOpportunity(draft).
+
+CLASSIFYING
+saveOpportunity() calls classifyOpportunity(draft.text).
+
+Classification order:
+1. Internship opening
+2. Funding announcement
+3. Startup announcement
+4. Hiring signal
+5. Job opening
+6. Networking opportunity
+7. Other
+
+DUPLICATE CHECKING
+saveOpportunity():
+1. Normalizes draft URL.
+2. Hashes normalized text.
+3. Calls isDuplicate(existing, candidate).
+
+A duplicate is found when normalized URL matches or content hash matches.
+
+SAVING
+- Opportunity gets crypto.randomUUID where available.
+- Fallback ID: timestamp-hash.
+- capturedAt is the current ISO timestamp.
+- category and contentHash are set.
+- Array is stored under internradar_opportunities.
+- New opportunity is prepended.
+
+DISPLAYING SAVED TAB
+- getOpportunities() reads Chrome storage.
+- Opportunity array is placed in React state.
+- Search checks text, author, and company.
+- Category filter checks item.category.
+- Opportunity cards are rendered.
+
+EDITING
+- updateOpportunity(updated) reads current array.
+- Recalculates category and contentHash.
+- Writes replacement array.
+
+DELETING
+- deleteOpportunity(id) reads current array.
+- Filters matching ID.
+- Writes updated array.
+
+
+5. DATA MODELS AND STORAGE
+
+CLASSIFICATION TYPES
+src/types/opportunity.ts defines:
+- Internship opening
+- Job opening
+- Startup announcement
+- Funding announcement
+- Hiring signal
+- Networking opportunity
+- Other
+
+Draft schema:
+interface OpportunityDraft {
+  text: string;
+  authorName?: string;
+  authorProfileUrl?: string;
+  companyName?: string;
+  originalUrl: string;
+  externalLinks?: string[];
+  publishedAt?: string;
+}
+
+Stored schema:
+interface Opportunity extends OpportunityDraft {
+  id: string;
+  capturedAt: string;
+  category: OpportunityType;
+  contentHash: string;
+  notes?: string;
+}
+
+STORAGE
+- Mechanism: browser.storage.local.
+- Key: internradar_opportunities.
+- Entire array is read and rewritten for save/update/delete.
+- No IndexedDB or backend database.
+
+DUPLICATE ALGORITHM
+normalizePostUrl():
+- Parses URL.
+- Removes hash.
+- Removes search parameters.
+- Removes www prefix.
+- Lowercases.
+- Removes trailing slash.
+
+normalizeContent():
+- NFKC normalization.
+- Lowercase.
+- Removes URLs.
+- Removes punctuation.
+- Collapses whitespace.
+
+contentHash():
+- FNV-1a-like 32-bit hash.
+- Returned as an eight-character hexadecimal string.
+
+isDuplicate():
+- Normalized URL match OR contentHash match.
+
+BACKWARD COMPATIBILITY
+- No migration system.
+- No per-record validation.
+- No schema version field.
+- No normalization of old stored records.
+
+DATA INTEGRITY RISKS
+- Array rewrite operations can lose concurrent updates.
+- Duplicate saves can race.
+- 32-bit hash collisions are possible.
+- Non-Latin text normalization can reduce uniqueness.
+- Malformed stored records can reach UI state.
+- notes field exists but is never used.
+- Category edit UI does not permit changing category explicitly.
+- Any text edit recalculates category and hash.
+
+
+6. FRONTEND AND UI
+
+RADAR TAB
+Functional:
+- LinkedIn connection status.
+- Capture current post button.
+- Manual capture modal.
+- Selected-post preview.
+- Recently captured list.
+- Structured extraction error text.
+
+Partially implemented:
+- Post selection depends on the disconnected/inactive picker path or inline button.
+
+SAVED TAB
+Functional:
+- Opportunity list.
+- Text/author/company search.
+- Category filtering.
+- Edit modal.
+- Delete action.
+- Storage-change refresh.
+
+TRACKER TAB
+Placeholder:
+- Tracker icon and heading.
+- Reserved-for-future-Phase message.
+- No tracking fields or application states.
+
+INBOX TAB
+Placeholder:
+- Inbox icon and heading.
+- No Gmail integration.
+- No messages or notifications.
+
+INSIGHTS TAB
+Placeholder:
+- Sparkles icon and heading.
+- No charts or analytics.
+
+
+7. BACKEND AND INTEGRATIONS
+
+Not present:
+- FastAPI backend.
+- SQLite.
+- PostgreSQL.
+- Gmail API integration.
+- Google OAuth.
+- AI or LLM integration.
+- Startup discovery engine.
+- Application tracking.
+- Chrome notifications.
+- Chrome alarms or scheduled tasks.
+- Authentication.
+- External HTTP fetches.
+
+README.md explicitly identifies these as outside the current Phase 1 scope.
+
+
+8. TESTING AND VERIFICATION
+
+TEST FILES
+- src/extraction/confirmed-dom.test.ts: 3 tests.
+- src/extraction/linkedin.test.ts: 5 tests.
+- src/utils/classify.test.ts: 3 tests.
+- src/utils/duplicates.test.ts: 3 tests.
+
+TOTAL: 14 tests across 4 files.
+
+CONFIRMED-DOM TESTS
+- Resolves smallest container from the text anchor.
+- Extracts text and author fallback from control menu.
+- Rejects containers containing more than one independent post.
+
+LINKEDIN EXTRACTION TESTS
+- Extracts feed metadata.
+- Rejects search URL as permalink.
+- Selects clicked post instead of another fixture post.
+- Does not infer a post among multiple fixtures.
+- Returns unique post for a single-post fixture.
+
+CLASSIFICATION TESTS
+- Internship classification.
+- Funding precedence before startup.
+- Other fallback.
+
+DUPLICATE TESTS
+- LinkedIn tracking parameter normalization.
+- Duplicate normalized URLs.
+- Duplicate normalized content.
+
+VERIFICATION RESULTS
+- npm run compile: passed.
+- npm run test: 4 test files passed, 14 tests passed.
+- npm run build: passed.
+- WXT production build generated manifest and content, background, and side-panel bundles successfully.
+
+IMPORTANT UNTESTED SCENARIOS
+- Actual Chrome extension loading.
+- Live LinkedIn DOM structure.
+- Side-panel opening and toolbar behavior.
+- Content-script reinjection.
+- Live post highlight.
+- Inline Save button attachment.
+- Picker activation.
+- Dynamic SPA navigation.
+- Post re-render stale selection.
+- Live permalink extraction.
+- Live external-link extraction.
+- Chrome storage concurrency.
+- Edit/delete browser interaction.
+
+Fixture limitation:
+The fixtures contain representative classes and confirmed live selector examples, but they do not prove exact live DOM structure or browser behavior.
+
+
+9. TECHNICAL DEBT AND KNOWN ISSUES
+
+CRITICAL
+- No browser-level LinkedIn verification exists.
+
+HIGH
+1. ACTIVATE_POST_PICKER is implemented but never activated.
+2. Normal document click cannot select a post.
+3. Inline button attachment can miss posts without an action bar or [data-urn].
+4. Storage read/write operations are not concurrency-safe.
+5. Live LinkedIn DOM assumptions may break container resolution.
+
+MEDIUM
+1. 32-bit content hash can collide.
+2. Duplicate normalization can false-positive on similar text.
+3. No migration or schema validation.
+4. refreshSelectedPreview() is unused.
+5. findLinkedInPost() is unused at runtime.
+6. Fixed 150 ms reinjection delay can race initialization.
+7. MutationObserver observes all body child mutations.
+8. Permalink/external-link heuristics may omit live formats.
+9. Stale selected nodes are detected after DOM removal but not replacement.
+
+LOW
+1. React StrictMode can run development effects twice before cleanup.
+2. Edit category cannot be manually changed meaningfully.
+3. assets/react.svg and public/wxt.svg appear unused.
+4. browser/chrome globals are mixed in background code.
+
+SECURITY AND PRIVACY
+- Post text, author, company, profile links, permalink, external links, timestamps, and IDs are stored locally.
+- No network transmission is implemented.
+- No encryption mechanism is applied to Chrome local storage.
+- LinkedIn DOM scraping and UI modification may have platform compliance and Terms of Service implications.
+
+PERFORMANCE
+- Full document MutationObserver on every childList mutation.
+- 180 ms debounced attachment scan over document.
+- Full opportunity array read/write for every save/update/delete.
+- Inline button injection and selector scans can become costly on large feeds.
+
+
+10. FEATURE COMPLETION MATRIX
+
+Feature | Status | Relevant files | Automated verification | Browser verification | Remaining work
+WXT extension shell | Implemented but unverified | wxt.config.ts, package.json | Compile/build pass | Not tested | Load and verify in Chrome
+MV3 manifest | Implemented and verified | Generated manifest | Build pass | Not tested | Verify permissions and routes
+Side-panel opening | Implemented but unverified | background.ts, sidepanel/* | Build pass | Not tested | Browser action test
+LinkedIn injection | Implemented but unverified | content.ts, wxt.config.ts | Build pass | Not tested | Verify matching routes
+Connection ping/reinjection | Implemented but unverified | App.tsx, background.ts, content.ts | Compilation only | Not tested | Live reload/disconnect tests
+Confirmed DOM anchors | Implemented but unverified | linkedin.ts | 3 fixture tests | Not tested | Live selector validation
+Post resolution | Partially implemented | linkedin.ts | jsdom tests pass | Not tested | Live nested-layout tests
+Normal click-to-select | Broken | content.ts, App.tsx | Not directly tested | Not tested | Connect activation or redesign
+Inline Save button | Implemented but unverified | content.ts | Build pass | Not tested | Live DOM button test
+Explicit picker mode | Partially implemented | content.ts | Not tested | Not tested | Connect UI activation
+Dynamic DOM observer | Implemented but unverified | content.ts | Not tested | Not tested | Live SPA navigation test
+Post metadata extraction | Implemented but unverified | linkedin.ts | jsdom tests pass | Not tested | Live metadata validation
+Rule classification | Implemented and verified | classify.ts | 3 tests pass | Not applicable | Improve/expand rules
+Duplicate detection | Implemented and verified | duplicates.ts | 3 tests pass | Not applicable | Stronger hash/identity testing
+Local storage CRUD | Implemented but unverified | opportunities.ts | Compilation only | Not tested | Browser storage test
+Saved search/filter | Implemented but unverified | App.tsx | Compilation only | Not tested | Browser interaction test
+Manual capture | Implemented but unverified | App.tsx | Compilation only | Not tested | Browser interaction test
+Edit/delete | Implemented but unverified | App.tsx | Compilation only | Not tested | Browser interaction test
+Tracker | Placeholder | App.tsx | No tests | Not tested | Future implementation
+Inbox | Placeholder | App.tsx | No tests | Not tested | Gmail integration
+Insights | Placeholder | App.tsx | No tests | Not tested | Analytics implementation
+Backend/database | Not implemented | None | None | None | Independent future milestone
+Gmail/OAuth | Not implemented | None | None | None | Independent future milestone
+AI/LLM | Not implemented | None | None | None | Independent future milestone
+Application tracking | Not implemented | None | None | None | Independent future milestone
+
+
+11. RECOMMENDED NEXT STEPS
+
+IMMEDIATE BLOCKERS
+1. Connect ACTIVATE_POST_PICKER to the side panel or remove the unreachable mode.
+2. Load the unpacked extension in Chrome.
+3. Validate the live feed DOM, confirmed selectors, and smallest-post container.
+4. Validate highlighting and inline Save button behavior.
+5. Validate permalink and external-link extraction.
+6. Validate reinjection timing and dynamic SPA navigation.
+7. Add storage concurrency protections before expanding capture modes.
+
+MANUAL BROWSER TESTS REQUIRED
+- Load extension.
+- Open LinkedIn feed/post/profile/search/job routes.
+- Confirm PING and reinjection.
+- Click a post with and without inline button.
+- Confirm highlight and preview.
+- Confirm author/company/permalink/external URL extraction.
+- Reload and navigate dynamically.
+- Save/search/edit/delete opportunities.
+- Repeat duplicate capture.
+
+PHASE 1 STATUS
+Phase 1 is not complete yet. Unit and build verification are satisfactory, but normal post selection is broken/unreachable and live LinkedIn behavior is unverified.
+
+NEXT IMPLEMENTATION
+1. Fix post selection activation.
+2. Validate live LinkedIn extraction.
+3. Add live-browser test evidence or a documented verification checklist.
+4. Improve reinjection race handling.
+5. Improve storage concurrency and migration.
+6. Expand classification/duplicate tests.
+
+APPLICATION TRACKING AND GMAIL
+Application tracking and Gmail integration can be developed independently of LinkedIn extraction because they do not share implementation dependencies. However, application tracking should extend or reuse the Opportunity model, and Gmail integration should add explicit authentication and storage permissions after the local capture path is stable.
+
+
+PROJECT HANDOFF
+
+1. Current working functionality:
+- TypeScript compilation and production build.
+- 14 unit tests.
+- React side panel with Radar and Saved tabs.
+- Chrome local opportunity storage.
+- Manual capture.
+- Rule-based classification.
+- URL/content duplicate detection.
+- Edit/delete operations.
+- LinkedIn content-script extraction code.
+- Inline Save button code.
+
+2. Current broken functionality:
+- Normal LinkedIn post clicking cannot activate selection through the current UI because picker activation is never sent.
+- Live LinkedIn success is not demonstrated.
+- Inline attachment and container resolution are not live-verified.
+
+3. Remaining Phase 1 requirements:
+- Complete and browser-test post selection.
+- Verify live text, author, company, permalink, and application extraction.
+- Verify storage and CRUD in Chrome.
+- Resolve live-DOM failures.
+- Complete manual browser verification of Radar and Saved flows.
+
+4. Architecture summary:
+- WXT-generated Chrome MV3 extension.
+- React side panel.
+- LinkedIn content script.
+- Background worker for reinjection and saving.
+- Browser-local opportunity array.
+- Rule-based classification and duplicate utilities.
+
+5. Recommended next development milestone:
+- Fix post selection activation and validate the complete LinkedIn capture pipeline in Chrome before beginning application tracking or Gmail integration.
