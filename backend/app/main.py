@@ -1,18 +1,38 @@
+import asyncio
+from contextlib import asynccontextmanager, suppress
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.routers.intelligence import router, service
+from app.routers import discovery
+from app.routers import contacts
 
 
-app = FastAPI(title="InternRadar Intelligence", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app):
+    discovery.store.initialize()
+    task = asyncio.create_task(discovery.scheduler())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="InternRadar Intelligence", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^chrome-extension://[a-z]{32}$",
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Content-Type"],
 )
 app.include_router(router)
+app.include_router(discovery.router)
+app.include_router(discovery.settings_router)
+app.include_router(contacts.router)
 
 
 @app.get("/health")

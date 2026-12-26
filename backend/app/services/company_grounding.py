@@ -1,0 +1,157 @@
+"""Explicit, bounded public company search. Shared by research and contact discovery."""
+import asyncio
+import re
+from urllib.parse import urlsplit
+from dataclasses import asdict
+
+from app.services.company_evidence import company_excerpt, company_subject, hostname, named, official_root, substantive
+from app.services.discovery import digest, now
+from app.services.discovery_intent import CONCEPTS, normalize
+from app.services.discovery_sources import FetchLimits
+from app.services.discovery_web import ProviderError, SearchHit, configured_providers
+
+VERSION = "company-grounding-v1"
+QUICK_LIMIT = 2
+DEEP_LIMIT = 4
+CONTACT_LIMIT = 2
+
+
+def context(company):
+    return (company["name"], *company.get("aliases", []))
+
+
+def public_config(company, store=None):
+    provider = configured_providers().get("tavily")
+    configured = bool(provider)
+    prefs = store.preferences() if store else None
+    return {"available": configured, "quick_limit": QUICK_LIMIT, "deep_limit": DEEP_LIMIT,
+            "contact_limit": CONTACT_LIMIT, "official_website": official_root(company.get("website")),
+            "daily_limit": prefs.web_daily_budget if prefs else None,
+            "monthly_limit": prefs.web_monthly_budget if prefs else None}
+
+
+def search_plan(company, purpose):
+    brand = re.sub(r'["\x00-\x1f]+', " ", company["name"]).strip()[:120]
+    target = f'"{brand}"'
+    return [
+        f"{target} official website product company founders",
+        (f"{target} founders CTO engineering leadership recruiters careers professional profiles"
+         if purpose == "contacts" else f"{target} product technical docs funding engineering careers CTO"),
+        f"{target} official API documentation engineering technology",
+        f"{target} funding announcement growth company background",
+        f"{target} open engineering positions careers internships",
+        f"{target} founders CTO engineering leadership company team",
+    ]
+
+
+def distinctive_topic(text):
+    normalized = f" {normalize(text)} "
+    return {key for key, groups in CONCEPTS.items() if key != "artificial intelligence"
+            and any(f" {term} " in normalized for term in (*groups[0], *groups[1]))}
+
+
+def resolve_website(company, hits):
+    website = official_root(company.get("website"))
+    if website:
+        return website, None
+    names = context(company)
+    description = company_excerpt(company.get("description"), names, title=company.get("source_title") or "")
+    identity_hints = " ".join([description, company.get("industry") or ""])
+    topics = distinctive_topic(identity_hints)
+    brands = {re.sub(r"[^a-z0-9]", "", normalize(name)) for name in names}
+    supported = {}
+    for hit in hits:
+        site = official_root(hit.url)
+        if not site or not company_subject(hit.title, names, title=True):
+            continue
+        host = hostname(site)
+        label = re.sub(r"[^a-z0-9]", "", host.partition(".")[0])
+        if len(label) < 4 or label not in brands or not substantive(hit.excerpt):
+            continue
+        trusted_link = next((other for other in hits if hostname(other.url) != host
+                             and any(named(other.excerpt, name) for name in names)
+                             and re.search(r"(?<![\w@.-])(?:https?://)?(?:www\.)?" + re.escape(host) + r"(?![\w.-])",
+                                           other.excerpt, re.I)), None)
+        corroborated_topic = topics & distinctive_topic(hit.title + " " + hit.excerpt)
+        if trusted_link or corroborated_topic:
+            supported.setdefault(host, (site, {"url": hit.url,
+                "corroboration": trusted_link.url if trusted_link else company.get("source_url"), "retrieved": hit.retrieved}))
+    if len(supported) == 1:
+        return next(iter(supported.values()))
+    return None, None
+
+
+async def collect_grounding(store, company, purpose, cap):
+    provider = configured_providers().get("tavily")
+    output = {"credits": 0, "cache_hits": 0, "queries": [], "warnings": [], "sources": [], "hits": [],
+              "website": official_root(company.get("website")), "website_evidence": None}
+    if not provider:
+        output["warnings"].append("Tavily web search is unavailable. Check the free-only search configuration.")
+        return output
+    prefs = store.preferences()
+    limits = FetchLimits(documents=6, concurrent=1, max_bytes=prefs.max_bytes, timeout=min(prefs.timeout_seconds, 8))
+    queries = search_plan(company, purpose)[:cap]
+    hits = {}
+    live = 0
+    for query in queries:
+        key = digest(VERSION, provider.id, provider.version, normalize(query), limits.documents, "page=0")
+        _, cached = store.cache_snapshot(key, prefs.cache_hours)
+        if cached is None:
+            if live:
+                await asyncio.sleep(provider.spacing)
+            blocked = store.reserve_provider_request(provider.id, prefs.web_daily_budget, prefs.web_monthly_budget, provider.spacing)
+            if blocked:
+                output["queries"].append({"query": query, "status": blocked})
+                output["warnings"].append("Tavily free search budget exhausted." if blocked == "budget-exhausted"
+                                          else "Tavily provider cooldown is active.")
+                break
+            live += 1
+            output["credits"] += 1
+            try:
+                values = await provider.search(query, limits.documents, limits)
+                cached = [asdict(hit) for hit in values]
+                store.discovery_cache(key, prefs.cache_hours, cached)
+                store.record_source(provider.id)
+            except ProviderError as exc:
+                output["queries"].append({"query": query, "status": exc.status})
+                output["warnings"].append(f"Tavily: {exc}")
+                if exc.cooldown:
+                    store.provider_cooldown(provider.id, exc.cooldown, str(exc))
+                store.record_source(provider.id, str(exc))
+                break
+            status = "live"
+        else:
+            output["cache_hits"] += 1
+            status = "cached"
+        output["queries"].append({"query": query, "status": status, "results": len(cached)})
+        for payload in cached:
+            previous = hits.get(payload["url"])
+            if previous is None or len(payload["excerpt"]) > len(previous.excerpt):
+                hits[payload["url"]] = SearchHit(**payload)
+    output["hits"] = list(hits.values())
+    output["sources"] = list(hits)
+    output["website"], output["website_evidence"] = resolve_website(company, hits.values())
+    if not output["website"]:
+        output["warnings"].append("An official company website could not be corroborated.")
+    return output
+
+
+def web_evidence(company, bundle):
+    site = hostname(bundle["website"])
+    evidence = []
+    for hit in bundle["hits"]:
+        official = bool(site and hostname(hit.url) == site)
+        quote = company_excerpt(hit.excerpt, context(company), contextual=not official, title=hit.title)
+        if not quote or (not quote.startswith("|") and not substantive(quote)):
+            continue
+        fields = ["Official site search excerpt" if official else "Company-specific independent search excerpt"]
+        if re.search(r"\b(?:raised|raises|secured|secures|closed)\s+(?:(?:US)?[$₹€£]|(?:USD|INR)\s|(?:a |its )?(?:seed|series [a-f]|funding))", quote, re.I):
+            fields.append("Growth: Published funding wording")
+        if (official and re.match(r"^/(?:careers?|jobs)(?:/|$)", urlsplit(hit.url).path, re.I)
+                and re.search(r"\b(?:now hiring|we are hiring|applications are open for)\b.{0,100}\b(?:interns?|engineers?|developers?)\b", quote, re.I)
+                and not re.search(r"\b(?:closed|expired|previously|not hiring|no longer)\b", quote, re.I)):
+            fields.append("Hiring: Company careers search excerpt (opening status unverified)")
+        evidence.append({"url": hit.url, "quote": quote, "fields": fields,
+                         "source_kind": "Company-reported" if official else "Independent search result",
+                         "dates": [hit.published] if hit.published else [], "retrieved": hit.retrieved})
+    return sorted(evidence, key=lambda item: (item["source_kind"] != "Company-reported", item["url"]))

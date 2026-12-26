@@ -34,8 +34,9 @@ def generation_schema() -> dict:
 
 
 class GeminiProvider(AIProvider):
-    def __init__(self) -> None:
-        self._model = settings.gemini_model
+    def __init__(self, *, model: str | None = None, max_attempts: int = 2) -> None:
+        self._model = model or settings.gemini_model
+        self._max_attempts = max_attempts
         self._client = None
 
     @property
@@ -75,13 +76,13 @@ class GeminiProvider(AIProvider):
 
         last_error: Exception | None = None
         response = None
-        for attempt in range(2):
+        for attempt in range(self._max_attempts):
             try:
                 response = await generate()
                 break
             except TimeoutError as exc:
                 last_error = exc
-                if attempt == 0:
+                if attempt + 1 < self._max_attempts:
                     await asyncio.sleep(0.5 * (attempt + 1))
                     continue
             except httpx.TimeoutException as exc:
