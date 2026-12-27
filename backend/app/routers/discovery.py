@@ -500,9 +500,10 @@ def import_company(payload: ManualCompany):
                           payload.website, payload.location, payload.stage, payload.size,
                           datetime.combine(payload.published, datetime.min.time(), tzinfo=timezone.utc).isoformat() if payload.published else None,
                           company_status=payload.company_status, industry=payload.industry, founded=payload.founded,
-                          founder=payload.founder, remote=payload.remote)
-    company_id, _, _, _ = store.upsert("manual", candidate)
-    return find(store.companies(company_id))
+                          founder=payload.remote)
+    company_id, created, _, _ = store.upsert("manual", candidate)
+    company = find(store.companies(company_id))
+    return company | {"id": company_id, "created": created}
 
 
 @router.post("/companies/import/preview")

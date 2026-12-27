@@ -11,9 +11,11 @@ from app.routers import contacts, discovery
 from app.services.company_research import Budget, ResearchService
 from app.services.discovery import DiscoveryStore, digest
 from app.services.discovery_sources import Candidate
-from app.services.professional_contacts import ContactInput, ContactStore, extract_existing, extract_existing_channels, extract_official, person, profile_url
+from app.services.professional_contacts import (ContactInput, ContactStore, extract_existing, extract_existing_channels,
+    extract_official, normalize_published_emails, person, profile_url, rank_contact)
 from app.services.research_profile import Profile
 from app.services.research_sources import collect_pages
+from app.services.company_grounding import search_plan
 
 
 @pytest.fixture
@@ -221,3 +223,26 @@ def test_contact_analysis_budgets_privacy_and_cache(setup):
     assert run["status"] == "completed" and run["recommendations"][0]["contact_id"] == contact_list[0]["id"]
     assert repeat["cache_hits"] == 1 and calls == ["groq"]
     assert service.usage("groq")["requests"] == 1
+
+
+def test_obfuscated_email_normalization_and_no_reply_rejection():
+    text = "Recruit careers [at] example [dot] com or careers(at)example.com. noreply@example.com"
+    assert normalize_published_emails(text) == ["careers@example.com"]
+
+
+def test_adaptive_hr_and_recruiter_search_queries():
+    company = {"name": "Example Systems", "size": 35, "website": "https://example.com"}
+    queries = search_plan(company, "contacts")
+    assert any("talent acquisition recruiter HR manager" in query for query in queries)
+    email_queries = search_plan(company, "email")
+    assert any("founder CTO HR recruiter email" in query for query in email_queries)
+
+
+def test_company_size_aware_ranking():
+    recruiter = person("Rina Rao", "Technical recruiter", "Rina Rao is a technical recruiter at Example Systems.", "https://example.com/team", emails=("careers@example.com",))
+    founder = person("Alex Rao", "Technical co-founder", "Alex Rao is the technical co-founder of Example Systems.", "https://example.com/team", emails=("alex@example.com",))
+    tiny = rank_contact(founder, {"name": "Example Systems", "size": 8})
+    larger = rank_contact(recruiter, {"name": "Example Systems", "size": 150})
+    unknown = rank_contact(recruiter, {"name": "Example Systems", "size": None})
+    assert tiny["score"] > rank_contact(recruiter, {"name": "Example Systems", "size": 8})["score"]
+    assert larger["score"] >= unknown["score"]

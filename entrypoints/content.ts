@@ -1,3 +1,5 @@
+import paperForest from '@/src/ui/paper-forest.css?raw';
+import inlineCaptureStyles from '@/src/ui/inline-capture.css?raw';
 import {
   extractLinkedInPost,
   getLinkedInPostDebugCounts,
@@ -6,6 +8,11 @@ import {
   resolveLinkedInPost,
 } from '@/src/extraction/linkedin';
 import type { OpportunityDraft } from '@/src/types/opportunity';
+import { normalizePostUrl } from '@/src/utils/duplicates';
+import {
+  isExtensionContextInvalidatedError,
+  removeInternRadarDomArtifacts,
+} from '@/src/utils/contentLifecycle';
 
 interface InternRadarWindow extends Window {
   __internradarContentReady?: boolean;
@@ -23,10 +30,19 @@ export default defineContentScript({
     'https://www.linkedin.com/jobs/*',
   ],
   runAt: 'document_idle',
-  main() {
+  main(ctx) {
     const state = window as InternRadarWindow;
-    if (state.__internradarContentReady) return;
+    // WXT invalidates older instances when this script is reinjected. DOM state is
+    // shared across extension generations, so remove artifacts left by a context
+    // Chrome invalidated during an extension reload.
+    removeInternRadarDomArtifacts();
+    const captureSheet = new CSSStyleSheet();
+    captureSheet.replaceSync(paperForest + inlineCaptureStyles);
+    const tokens = captureSheet.cssRules[0] as CSSStyleRule;
+    const pickerAccent = tokens.style.getPropertyValue('--accent').trim();
+    document.adoptedStyleSheets.push(captureSheet);
     state.__internradarContentReady = true;
+    let disposed = false;
 
     const devLog = (...args: unknown[]) => {
       if (import.meta.env.DEV && state.__internradarDebugEnabled) console.debug('[InternRadar]', ...args);
@@ -34,6 +50,13 @@ export default defineContentScript({
     devLog('Content script initialized');
     const logAnchorCounts = () => devLog('DOM anchors', getLinkedInPostDebugCounts());
     logAnchorCounts();
+    const notifyPicker = async (type: string) => {
+      try {
+        if (!disposed && ctx.isValid) await browser.runtime.sendMessage({ type });
+      } catch (caught) {
+        if (isExtensionContextInvalidatedError(caught)) void ctx.isInvalid;
+      }
+    };
 
     const selectPost = (post: HTMLElement) => {
       if (state.__internradarSelectedPost && state.__internradarSelectedPost !== post) {
@@ -41,32 +64,30 @@ export default defineContentScript({
         state.__internradarSelectedPost.style.outlineOffset = '';
       }
       state.__internradarSelectedPost = post;
-      post.style.outline = '2px solid #b9d96b';
+      post.style.outline = `2px solid ${pickerAccent}`;
       post.style.outlineOffset = '3px';
-      void browser.runtime.sendMessage({ type: 'LINKEDIN_POST_SELECTED' })
-        .then(() => devLog('Selection notification delivered'))
-        .catch(() => devLog('Selection notification delivery failed'));
+      void notifyPicker('LINKEDIN_POST_SELECTED');
     };
 
     let hoveredPost: HTMLElement | null = null;
 
-    document.addEventListener('mouseover', (event) => {
+    ctx.addEventListener(document, 'mouseover', (event) => {
       if (!state.__internradarPickerActive) return;
       const target = event.target instanceof Element ? event.target : null;
       devLog('Hovered element', target?.tagName);
       if (!target) return;
       const post = resolveLinkedInPost(target);
       if (hoveredPost && hoveredPost !== post) {
-        hoveredPost.style.outline = hoveredPost === state.__internradarSelectedPost ? '2px solid #b9d96b' : '';
+        hoveredPost.style.outline = hoveredPost === state.__internradarSelectedPost ? `2px solid ${pickerAccent}` : '';
       }
       hoveredPost = post;
       if (post) {
-        post.style.outline = '2px dashed #b9d96b';
+        post.style.outline = `2px dashed ${pickerAccent}`;
         post.style.outlineOffset = '3px';
       }
-    }, true);
+    }, { capture: true });
 
-    document.addEventListener('click', (event) => {
+    ctx.addEventListener(document, 'click', (event) => {
       if (!state.__internradarPickerActive) return;
       const target = event.target instanceof Element ? event.target : null;
       devLog('Clicked element', target?.tagName);
@@ -86,18 +107,19 @@ export default defineContentScript({
 
       const draft = extractLinkedInPost(post);
       devLog(draft.text ? 'Extraction result ready' : 'Extraction failure: missing text', draft.originalUrl ? 'permalink present' : 'permalink missing');
-    }, true);
+    }, { capture: true });
 
-    document.addEventListener('keydown', (event) => {
+    ctx.addEventListener(document, 'keydown', (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !state.__internradarPickerActive) return;
       state.__internradarPickerActive = false;
-      if (hoveredPost) hoveredPost.style.outline = hoveredPost === state.__internradarSelectedPost ? '2px solid #b9d96b' : '';
+      if (hoveredPost) hoveredPost.style.outline = hoveredPost === state.__internradarSelectedPost ? `2px solid ${pickerAccent}` : '';
       devLog('Picker exited with Escape');
-      void browser.runtime.sendMessage({ type: 'LINKEDIN_POST_PICKER_CANCELLED' });
-    }, true);
+      void notifyPicker('LINKEDIN_POST_PICKER_CANCELLED');
+    }, { capture: true });
 
     let mutationTimer: number | undefined;
     const attachCaptureButtons = () => {
+      if (disposed || ctx.isInvalid) return;
       const posts = new Set<HTMLElement>();
       document.querySelectorAll<HTMLElement>('span[data-testid="expandable-text-box"] , button[aria-label^="Open control menu for post by"]')
         .forEach((anchor) => {
@@ -112,24 +134,19 @@ export default defineContentScript({
         post.dataset.internradarCaptureAttached = 'true';
 
         const button = document.createElement('button');
+        button.dataset.internradarCaptureButton = 'true';
         button.type = 'button';
         button.textContent = 'Save to InternRadar';
         button.setAttribute('aria-label', 'Save this LinkedIn post to InternRadar');
-        Object.assign(button.style, {
-          margin: '8px 12px 10px',
-          border: '1px solid #b9d96b',
-          borderRadius: '999px',
-          background: '#111411',
-          color: '#b9d96b',
-          padding: '6px 10px',
-          fontSize: '12px',
-          fontWeight: '700',
-          cursor: 'pointer',
-        });
         post.appendChild(button);
 
-        button.addEventListener('click', async (event) => {
+        ctx.addEventListener(button, 'click', async (event) => {
           event.stopPropagation();
+          if (disposed || ctx.isInvalid) {
+            button.textContent = 'Extension updated — refresh page';
+            button.title = 'Refresh this LinkedIn page to reconnect InternRadar.';
+            return;
+          }
           selectPost(post);
           const draft = extractLinkedInPost(post);
           if (!draft.text.trim()) {
@@ -138,22 +155,48 @@ export default defineContentScript({
           }
           try {
             const result = await browser.runtime.sendMessage({ type: 'SAVE_OPPORTUNITY', draft }) as { duplicate?: boolean; saved?: boolean };
-            button.textContent = result?.duplicate ? 'Already saved' : result?.saved ? 'Saved ✓' : 'Save failed';
-            window.setTimeout(() => { button.textContent = 'Save to InternRadar'; }, 2500);
-          } catch {
-            button.textContent = 'Save failed';
+            button.textContent = result?.duplicate ? 'Already saved' : result?.saved
+              ? draft.capture?.completeness === 'possibly-truncated' ? 'Saved · expand post to recapture' : 'Saved ✓'
+              : 'Save failed';
+            ctx.setTimeout(() => { if (button.isConnected) button.textContent = 'Save to InternRadar'; }, 2500);
+          } catch (caught) {
+            if (isExtensionContextInvalidatedError(caught) || ctx.isInvalid) {
+              if (button.isConnected) {
+                button.textContent = 'Extension updated — refresh page';
+                button.title = 'Refresh this LinkedIn page to reconnect InternRadar.';
+                button.disabled = true;
+              }
+              return;
+            }
+            if (button.isConnected) button.textContent = 'Save failed';
           }
         });
       });
     };
 
     attachCaptureButtons();
-    new MutationObserver(() => {
+    const observer = new MutationObserver(() => {
+      if (disposed || ctx.isInvalid) return;
       window.clearTimeout(mutationTimer);
-      mutationTimer = window.setTimeout(attachCaptureButtons, 180);
-    }).observe(document.body, { childList: true, subtree: true });
+      mutationTimer = ctx.setTimeout(attachCaptureButtons, 180);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
 
-    browser.runtime.onMessage.addListener((message: unknown) => {
+    const onRuntimeMessage = (message: unknown) => {
+      if (disposed || ctx.isInvalid) return false;
+      const recapture = message as { type?: string; originalUrl?: string } | null;
+      if (recapture?.type === 'RECAPTURE_LINKEDIN_POST' && typeof recapture.originalUrl === 'string') {
+        const anchors = document.querySelectorAll('span[data-testid="expandable-text-box"], button[aria-label^="Open control menu for post by"]');
+        const posts = new Set(Array.from(anchors, resolveLinkedInPost));
+        for (const post of posts) {
+          if (!post || isAdvertisement(post)) continue;
+          const draft = extractLinkedInPost(post);
+          if (draft.text && draft.originalUrl && normalizePostUrl(draft.originalUrl) === normalizePostUrl(recapture.originalUrl)) {
+            return Promise.resolve({ draft });
+          }
+        }
+        return Promise.resolve({ draft: null });
+      }
       if (isPingMessage(message)) return Promise.resolve({ ok: true, ready: true });
 
       if (isSetDebugMessage(message)) {
@@ -172,11 +215,11 @@ export default defineContentScript({
       if (isCancelPickerMessage(message)) {
         state.__internradarPickerActive = false;
         if (hoveredPost) {
-          hoveredPost.style.outline = hoveredPost === state.__internradarSelectedPost ? '2px solid #b9d96b' : '';
+          hoveredPost.style.outline = hoveredPost === state.__internradarSelectedPost ? `2px solid ${pickerAccent}` : '';
           hoveredPost.style.outlineOffset = '';
         }
         devLog('Picker cancelled');
-        void browser.runtime.sendMessage({ type: 'LINKEDIN_POST_PICKER_CANCELLED' });
+        void notifyPicker('LINKEDIN_POST_PICKER_CANCELLED');
         return Promise.resolve({ ok: true });
       }
 
@@ -212,6 +255,32 @@ export default defineContentScript({
       }
       devLog('Capture result', 'READY');
       return Promise.resolve({ ok: true, reasonCode: 'READY', draft, reason: undefined });
+    };
+    browser.runtime.onMessage.addListener(onRuntimeMessage);
+
+    ctx.onInvalidated(() => {
+      if (disposed) return;
+      disposed = true;
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter(sheet => sheet !== captureSheet);
+      observer.disconnect();
+      window.clearTimeout(mutationTimer);
+      try {
+        browser.runtime.onMessage.removeListener(onRuntimeMessage);
+      } catch {
+        // Chrome may revoke runtime access before WXT emits invalidation.
+      }
+      state.__internradarPickerActive = false;
+      if (hoveredPost) {
+        hoveredPost.style.outline = '';
+        hoveredPost.style.outlineOffset = '';
+      }
+      if (state.__internradarSelectedPost) {
+        state.__internradarSelectedPost.style.outline = '';
+        state.__internradarSelectedPost.style.outlineOffset = '';
+      }
+      state.__internradarSelectedPost = undefined;
+      state.__internradarContentReady = false;
+      removeInternRadarDomArtifacts();
     });
   },
 });

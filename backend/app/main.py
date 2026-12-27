@@ -7,19 +7,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.routers.intelligence import router, service
 from app.routers import discovery
-from app.routers import contacts
+from app.routers import contacts, gmail
 
 
 @asynccontextmanager
 async def lifespan(app):
     discovery.store.initialize()
-    task = asyncio.create_task(discovery.scheduler())
+    gmail.protect_logs()
+    tasks = [asyncio.create_task(discovery.scheduler()), asyncio.create_task(gmail.scheduler())]
     try:
         yield
     finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 app = FastAPI(title="InternRadar Intelligence", version="1.0.0", lifespan=lifespan)
@@ -33,6 +36,8 @@ app.include_router(router)
 app.include_router(discovery.router)
 app.include_router(discovery.settings_router)
 app.include_router(contacts.router)
+app.include_router(gmail.router)
+app.include_router(gmail.callback)
 
 
 @app.get("/health")

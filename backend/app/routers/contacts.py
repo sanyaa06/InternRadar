@@ -14,7 +14,8 @@ from app.routers import discovery
 from app.services.company_research import Generation, ResearchService, analysis_scope_reason
 from app.services.discovery import digest, now
 from app.services.company_evidence import official_root
-from app.services.company_grounding import CONTACT_LIMIT, collect_grounding, public_config
+from app.services.company_grounding import (CONTACT_LIMIT, CONTACT_EMAIL_LIMIT, CONTACT_EXTENDED_LIMIT,
+                                             collect_grounding, public_config)
 from app.services.professional_contacts import (
     EXTRACTION_VERSION, ContactInput, ContactStore, extract_existing, extract_existing_channels, extract_official, extract_search_contacts, person, valid_name,
 )
@@ -29,6 +30,8 @@ PURPOSE = "contact relevance"
 class DiscoverContacts(BaseModel):
     official_pages: bool = True
     web_search: bool = False
+    email_only: bool = False
+    extended: bool = False
     refresh: bool = False
     tracker_contacts: list[ContactInput] = Field(default_factory=list, max_length=20)
 
@@ -73,10 +76,12 @@ async def discover_people(run, company, payload, repository):
         run["sources"] = sorted(set(run["sources"]) | {channel["url"] for channel in known_channels})
         run["created"] = repository.persist(company["id"], earlier + supplied, known_channels)
         website = official_root(company.get("website"))
-        if payload.web_search:
-            run["progress"] = "Searching for public leadership and company contact sources"
+        if payload.web_search or payload.email_only or payload.extended:
+            search_purpose = "email" if payload.email_only else "contacts"
+            search_cap = CONTACT_EXTENDED_LIMIT if payload.extended else CONTACT_EMAIL_LIMIT if payload.email_only else CONTACT_LIMIT
+            run["progress"] = "Searching for public leadership, HR and recruitment sources" if search_purpose == "contacts" else "Searching for published recruitment email addresses"
             repository.save_run(run)
-            bundle = await collect_grounding(store, company, "contacts", CONTACT_LIMIT)
+            bundle = await collect_grounding(store, company, search_purpose, search_cap)
             website = bundle["website"]
             run["grounding"] = {key: value for key, value in bundle.items() if key not in {"hits", "warnings"}}
             run["cache_hits"] += bundle["cache_hits"]
@@ -94,6 +99,7 @@ async def discover_people(run, company, payload, repository):
             if cached is None or (payload.refresh and cached["checked_at"] < (now() - timedelta(minutes=2)).isoformat()):
                 try:
                     pages = await collect_pages(website, "deep", contact_pages=True)
+                    run["pages_retrieved"] = len(pages)
                     documents = [(page["url"], digest(page["html"])) for page in pages]
                     parsed_key = digest(EXTRACTION_VERSION, company["id"], company["name"], documents)
                     parsed = store.discovery_cache(parsed_key, CACHE_HOURS)
@@ -101,6 +107,10 @@ async def discover_people(run, company, payload, repository):
                         contacts, channels = extract_official(company | {"website": website}, pages)
                         parsed = {"contacts": contacts, "channels": channels}
                         store.discovery_cache(parsed_key, CACHE_HOURS, parsed)
+                    official_channels = parsed.get("channels", [])
+                    official_emails = {channel["value"].casefold() for channel in official_channels if "@" in channel.get("value", "")}
+                    run["emails_extracted"] = len(set(run.get("emails_extracted", [])) | official_emails) if isinstance(run.get("emails_extracted"), set) else run["emails_extracted"] + len(official_emails)
+                    run["emails_accepted"] = run["emails_extracted"]
                     cached = {"sources": [page["url"] for page in pages], "documents": documents,
                               "checked_at": now().isoformat(), "parsed": parsed}
                     store.discovery_cache(source_key, CACHE_HOURS, cached)
@@ -114,8 +124,12 @@ async def discover_people(run, company, payload, repository):
             if cached:
                 if not cached["sources"] and not run["errors"]:
                     run["errors"].append("The official host did not return permitted public pages.")
+                run["pages_retrieved"] = max(run["pages_retrieved"], len(cached["sources"]))
                 run["sources"] = sorted(set(run["sources"]) | set(cached["sources"]))
                 parsed = cached["parsed"]
+                official_emails = {channel["value"].casefold() for channel in parsed.get("channels", []) if "@" in channel.get("value", "")}
+                run["emails_extracted"] += len(official_emails)
+                run["emails_accepted"] = run["emails_extracted"]
                 run["created"] += repository.persist(company["id"], parsed["contacts"], parsed["channels"],
                                                       checked_at=cached["checked_at"])
         if not run["sources"] and not run["errors"]:

@@ -16,15 +16,28 @@ from app.services.discovery_sources import public_link
 EXTRACTION_VERSION = "contacts-v1"
 EMAIL = re.compile(r"[a-z0-9.!#$%&'+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.I)
 GENERIC = re.compile(r"^(?:careers?|jobs?|hiring|recruit(?:ment|ing)?|talent|hr|people|join(?:us|ourteam)?|internships?|apply|workwithus|info|hello|contact|team|office|admin|sales|support|press|media|business)(?:[._+-].*)?$", re.I)
-ROLES = r"(?:technical co[- ]?founder|co[- ]?founder|founder|chief technology officer|chief executive officer|CTO|CEO|engineering lead|head of engineering|engineering manager|hiring manager|technical recruiter|recruiter|talent acquisition(?: lead| manager)?)"
+ROLES = r"(?:technical co[- ]?founder|co[- ]?founder|founder|chief technology officer|VP of engineering|vice president of engineering|chief executive officer|CTO|CEO|engineering lead|head of engineering|engineering manager|founding engineer|technical hiring manager|hiring manager|technical recruiter|recruitment (?:specialist|manager)|recruiter|talent acquisition(?: specialist| lead| manager)?|HR (?:manager|executive)|human resources (?:manager|executive)|people operations(?: manager)?|university recruiter|campus recruitment manager)"
 ROLE_LINE = re.compile(r"^([^,|:–—]{3,80}?)(?:\s*[,|:–—]\s*|\s+-\s+)((?:(?:former|previous)\s+)?"+ROLES+r"(?:\s*(?:&|and|,)\s*"+ROLES+r")*)$", re.I)
 ROLE_BEFORE = re.compile(r"^((?:(?:former|previous)\s+)?"+ROLES+r")\s*[:–—]\s*([^,|:–—]{3,80})$", re.I)
 HISTORICAL = re.compile(r"\b(?:former|previous|previously|stepped down|left the company|until \d{4})\b", re.I)
 PERSON_NAME = r"(?:[A-Z][^\W\d_.'’\-]*(?:[.'’\-][^\W\d_]+)*)(?:\s+[A-Z][^\W\d_.'’\-]*(?:[.'’\-][^\W\d_]+)*){1,4}"
-NAMED_ROLE = re.compile(r"(?P<name>" + PERSON_NAME + r")\s+(?:is\s+)?its\s+(?P<title>(?i:" + ROLES +
-                        r")(?:\s*(?:&|and|,)\s*(?i:" + ROLES + r"))*)\b")
+NAMED_ROLE_NAME = r"(?:(?!is\b|its\b|and\b)[A-Z][^\W\d_.'’\-]*(?:[.'’\-][^\W\d_]+)*)(?:\s+(?!is\b|its\b|and\b)(?:[A-Z][^\W\d_.'’\-]*(?:[.'’\-][^\W\d_]+)*)){1,4}"
+NAMED_ROLE = re.compile(r"(?<![A-Za-z])(?P<name>" + NAMED_ROLE_NAME + r")\s+(?:is\s+)?its\s+(?P<title>" + ROLES +
+                        r"(?:\s*(?:&|and|,)\s*" + ROLES + r")*)\b", re.I)
 NAMED_FOUNDERS = re.compile(r"\b(?:its|the company.s|the) (?:site|website|company) names?\s+(" + PERSON_NAME +
                            r"(?:\s*(?:,|and|&)\s*" + PERSON_NAME + r")*)\s+as (?:its|the company.s) founders?\b", re.I)
+OBFUSCATED_EMAIL = re.compile(r"\b([a-z0-9.!#$%&'+/=?^_`{|}~-]+)\s*(?:\[at\]|\(at\)|\bat\b)\s*([a-z0-9-]+(?:\.[a-z0-9-]+)*?)\s*(?:\[dot\]|\(dot\)|\bdot\b)\s*([a-z]{2,63})\b", re.I)
+NO_REPLY = re.compile(r"^(?:no[-_.]?reply|donotreply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|noreply)")
+
+
+def normalize_published_emails(text):
+    """Normalize only explicitly published address forms; never infer or guess addresses."""
+    if not isinstance(text, str):
+        return []
+    values = [match.group(0).casefold() for match in EMAIL.finditer(text)]
+    for match in OBFUSCATED_EMAIL.finditer(text):
+        values.append(f"{match.group(1)}@{match.group(2)}.{match.group(3)}".casefold())
+    return list(dict.fromkeys(value for value in values if not NO_REPLY.search(value.split("@", 1)[0])))
 
 
 def normalized(text):
@@ -62,10 +75,14 @@ def profile_url(value):
 def category(title):
     for kind, pattern in (
         ("Technical co-founder", r"technical co[- ]?founder"),
-        ("CTO", r"\bcto\b|chief technology officer"), ("CEO", r"\bceo\b|chief executive officer"),
-        ("Co-founder", r"co[- ]?founder"), ("Founder", r"\bfounder\b"),
-        ("Engineering lead", r"engineering lead|head of engineering"), ("Engineering manager", r"engineering manager"),
-        ("Talent acquisition", r"talent acquisition"), ("Recruiter", r"recruiter"), ("Hiring manager", r"hiring manager"),
+        ("CTO", r"\bcto\b|chief technology officer|VP of engineering|vice president of engineering"),
+        ("Engineering manager", r"engineering (?:manager|lead)|head of engineering|technical hiring manager|hiring manager"),
+        ("Founding engineer", r"founding engineer"),
+        ("Talent acquisition", r"talent acquisition|people operations|campus recruitment|university recruiter"),
+        ("Recruiter", r"technical recruiter|recruitment (?:specialist|manager)|recruiter|human resources|\bHR\b"),
+        ("CEO", r"\bceo\b|chief executive officer"),
+        ("Co-founder", r"co[- ]?founder"),
+        ("Founder", r"\bfounder\b"),
     ):
         if re.search(pattern, title, re.I):
             return kind
@@ -214,6 +231,15 @@ def extract_search_contacts(company, bundle):
                             item["role_status"] = item["evidence"][0]["status"] = "Historical"
                         item["evidence"][0]["retrieved"] = hit.retrieved
                         contacts.append(item)
+        for email in normalize_published_emails(quote):
+            local, _, domain = email.rpartition("@")
+            if NO_REPLY.search(local):
+                continue
+            company_associated = any(re.search(re.escape(name), quote, re.I) for name in names if name)
+            if company_associated and ((company_host and domain.casefold() == company_host) or
+                                      (GENERIC.fullmatch(local) and re.search(r"(?:career|recruit|hiring|talent|intern|people|hr)", quote, re.I))):
+                kind = "Recruitment email" if re.search(r"careers?|recruit|hiring|jobs?|talent|intern|hr|people", local + " " + quote, re.I) else "Company email"
+                channels.append({"value": email, "url": hit.url, "quote": quote[:600], "kind": kind})
         if company_host and hostname(hit.url) == company_host:
             lines = {"evidence": [{"url": hit.url, "excerpt": quote}]}
             channels.extend(extract_existing_channels({"website": bundle["website"], **lines}, []))
@@ -234,11 +260,15 @@ def extract_existing_channels(company, reports):
     for source, quote in rows:
         if not isinstance(quote, str) or not safe_url(source) or (urlsplit(source).hostname or "").removeprefix("www.") != host:
             continue
-        for match in EMAIL.finditer(quote):
-            email = match[0]
+        for email in normalize_published_emails(quote):
             local, _, domain = email.rpartition("@")
+            if NO_REPLY.search(local):
+                continue
             if domain.casefold() == host and GENERIC.fullmatch(local):
-                kind = "Recruitment email" if re.match(r"careers?|recruit|hiring|jobs?|talent|intern|hr", local, re.I) else "Company email"
+                kind = "Recruitment email" if re.search(r"careers?|recruit|hiring|jobs?|talent|intern|hr|people", local + " " + quote, re.I) else "Company email"
+                result.append({"value": email, "url": source, "quote": quote[:600], "kind": kind})
+            elif GENERIC.fullmatch(local) and re.search(r"(?:career|recruit|hiring|talent|intern|people|hr)", quote, re.I):
+                kind = "Recruitment email"
                 result.append({"value": email, "url": source, "quote": quote[:600], "kind": kind})
     return result
 
@@ -301,9 +331,16 @@ def extract_official(company, pages):
     def business_email(value):
         if not isinstance(value, str):
             return None
-        value = unquote(value.removeprefix("mailto:").split("?")[0]).strip()
-        domain = value.rpartition("@")[2].casefold()
-        return value if EMAIL.fullmatch(value) and host and (domain == host or domain.endswith("." + host)) else None
+        value = unquote(value.removeprefix("mailto:").split("?")[0]).strip().casefold()
+        if not EMAIL.fullmatch(value) or NO_REPLY.search(value.split("@", 1)[0]):
+            return None
+        domain = value.rpartition("@")[2]
+        local = value.split("@", 1)[0]
+        if host and (domain == host or domain.endswith("." + host)):
+            return value
+        if re.match(r"(?:careers?|jobs?|hiring|recruit(?:ment|ing)?|talent|hr|people|intern(?:ship)?|university|campus)", local, re.I):
+            return value
+        return None
 
     def channel(value, source, quote, kind):
         channels.append({"value": value, "url": source, "quote": quote[:600], "kind": kind})
@@ -399,10 +436,10 @@ def extract_official(company, pages):
                 if kind:
                     channel(target, source, label or urlsplit(target).path, kind)
         attached = {email.casefold() for item in people for email in item["emails"]}
-        for match in EMAIL.finditer(" ".join(parser.text)):
-            email = business_email(match[0])
-            if email and email.casefold() not in attached and GENERIC.fullmatch(email.split("@")[0]):
-                kind = "Recruitment email" if re.match(r"careers?|recruit|hiring|jobs?|talent|intern|hr", email, re.I) else "Company email"
+        for email in normalize_published_emails(" ".join(parser.text)):
+            email = business_email(email)
+            if email and email.casefold() not in attached and GENERIC.fullmatch(email.split("@", 1)[0]):
+                kind = "Recruitment email" if re.match(r"careers?|recruit|hiring|jobs?|talent|intern|hr", email.split("@", 1)[0], re.I) else "Company email"
                 channel(email, source, email, kind)
         contacts.extend(people)
     return contacts, channels
@@ -411,25 +448,52 @@ def extract_official(company, pages):
 def rank_contact(contact, company, target_roles=()):
     title = contact["title"]
     kind = category(title)
-    score = {"CTO": 58, "Technical co-founder": 60, "Engineering lead": 56, "Engineering manager": 54,
-             "Recruiter": 46, "Talent acquisition": 46, "Hiring manager": 48, "Founder": 40,
-             "Co-founder": 42, "CEO": 38}.get(kind, 18)
-    reasons = [f"{kind} role relevance"]
     size = company.get("size")
+    try:
+        size = int(size) if size is not None else None
+    except (TypeError, ValueError):
+        size = None
     stage = (company.get("stage") or "").casefold()
-    if ((size and size <= 30) or stage in {"bootstrapped", "pre-seed", "seed"}) and kind in {"Technical co-founder", "CTO", "Founder", "Co-founder"}:
-        score += 8
-        reasons.append("Leadership can be a useful starting point at a small or early-stage company")
-    if size and size >= 100 and kind in {"Engineering manager", "Recruiter", "Talent acquisition"}:
-        score += 8
-        reasons.append("Engineering management or recruiting at a larger team")
+    base = {"Technical co-founder": 60, "CTO": 58, "Founder": 44, "Co-founder": 46,
+            "Founding engineer": 55, "Engineering manager": 56, "Engineering lead": 54,
+            "Talent acquisition": 50, "Recruiter": 52, "CEO": 38,
+            "Hiring manager": 58, "University recruiter": 48}.get(kind, 18)
+    score = base
+    reasons = [f"{kind} role relevance"]
+    if size is not None and size <= 10:
+        if kind in {"Technical co-founder", "CTO", "Founding engineer", "Founder", "Co-founder"}:
+            score += 12
+            reasons.append("Leadership or founding engineering is a practical first route in a very small startup")
+        if kind in {"Recruiter", "Talent acquisition"}:
+            score += 4
+    elif size is not None and size <= 50:
+        if kind in {"CTO", "Engineering manager", "Engineering lead", "Technical co-founder", "Recruiter", "Talent acquisition"}:
+            score += 10
+            reasons.append("Role matches a small-to-growing startup outreach structure")
+    elif size is not None and size <= 200:
+        if kind in {"Recruiter", "Talent acquisition", "Engineering manager", "Hiring manager", "University recruiter"}:
+            score += 12
+            reasons.append("Recruitment or engineering management is likely actionable at this team size")
+    elif size is not None:
+        if kind in {"Recruiter", "Talent acquisition", "University recruiter", "Hiring manager"}:
+            score += 14
+            reasons.append("Recruitment channel is prioritized for a larger company")
+    else:
+        if kind in {"Technical co-founder", "CTO", "Recruiter", "Talent acquisition", "Engineering manager", "Hiring manager"}:
+            score += 6
+            reasons.append("Useful fallback because company size is unknown")
+    if stage in {"pre-seed", "seed", "bootstrapped"} and kind in {"Technical co-founder", "CTO", "Founder", "Co-founder", "Founding engineer"}:
+        score += 6
     matches = [role for role in target_roles if role.strip() and role.casefold() in title.casefold()]
     if matches:
         score += 6
         reasons.append("Title matches a preferred role")
-    if contact.get("emails") or contact.get("profiles"):
+    if contact.get("emails"):
+        score += 12
+        reasons.append("Published professional email available")
+    elif contact.get("profiles"):
         score += 8
-        reasons.append("Professional contact channel available")
+        reasons.append("Source-backed professional profile available")
     published = [item["published"][:10] for item in contact.get("evidence", []) if item.get("published")]
     latest = max(published, default=None)
     freshness = "Undated"
@@ -443,12 +507,12 @@ def rank_contact(contact, company, target_roles=()):
     if contact["role_status"] == "Historical":
         score -= 30
         reasons.append("Historical role; verify present affiliation")
-    if contact["outreach"] == "Contacted":
+    if contact.get("outreach") == "Contacted":
         score -= 12
         reasons.append("Outreach already recorded")
     missing = [label for key, label in (("emails", "Professional email"), ("profiles", "Professional profile"))
                if not contact.get(key)]
-    if not company.get("size"):
+    if size is None:
         missing.append("Company size")
     if contact["role_status"] != "Current as sourced":
         missing.append("Confirmed current role")
@@ -635,7 +699,8 @@ class ContactStore:
             return latest[0], False
         run = {"id": uuid4().hex, "company_id": company, "kind": kind, "started": now().isoformat(), "status": "running",
                "progress": "Queued", "sources": [], "errors": [], "contacts_found": 0, "created": 0, "cache_hits": 0,
-               "ai_requests": 0, "recommendations": []}
+               "pages_retrieved": 0, "emails_extracted": 0, "emails_accepted": 0, "emails_rejected": 0,
+               "email_rejections": [], "missing": [], "ai_requests": 0, "recommendations": []}
         try:
             with self.store.connect() as db:
                 db.execute("INSERT INTO contact_runs VALUES (?,?,?,?,?,?)",

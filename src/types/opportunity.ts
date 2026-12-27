@@ -1,5 +1,7 @@
 export const OPPORTUNITY_TYPES = [
   'Internship opening',
+  'Technical experience',
+  'Future hiring intention',
   'Job opening',
   'Startup announcement',
   'Funding announcement',
@@ -19,6 +21,66 @@ export interface OpportunityDraft {
   sourcePageUrl?: string;
   externalLinks?: string[];
   publishedAt?: string;
+  signalCategory?: string;
+  companyCandidates?: { name: string; role: string; evidence: string; sourceUrl?: string }[];
+  capture?: { characterCount: number; completeness: 'complete' | 'possibly-truncated' | 'unknown'; capturedAt: string };
+  linkLabels?: Record<string, string>;
+}
+
+export type Confidence = 'high' | 'medium' | 'low';
+export type VerificationStatus = 'unverified' | 'needs-review' | 'verified';
+export type AIEnrichmentStatus = 'not-analyzed' | 'queued' | 'analyzing' | 'ai-enriched' | 'needs-review' | 'analysis-failed';
+
+export interface FieldEvidence {
+  value: unknown;
+  confidence: Confidence;
+  evidence: string[];
+  method: string;
+}
+
+export interface OpportunityRole {
+  id: string;
+  title: string;
+  method?: string;
+  confidence: Confidence;
+  evidence: string[];
+}
+
+export interface StipendRange {
+  payment?: 'paid' | 'unpaid' | 'unspecified';
+  minimum?: number;
+  maximum?: number;
+  currency?: string;
+  period?: 'hour' | 'month' | 'year' | 'stipend' | 'unknown';
+  confidence: Confidence;
+  evidence: string[];
+}
+
+export interface StructuredFields {
+  classifiedLinks?: { url: string; kind: 'application' | 'company' | 'technology' | 'social' | 'other' | 'unknown'; evidence: string[] }[];
+  skillGroups?: { type: 'any_of' | 'all_of'; skills: string[]; minimumRequired: number; evidence: string; preferred?: boolean }[];
+  mentionedSkills?: FieldEvidence[];
+  hiringCompanyName?: FieldEvidence;
+  authorEmployer?: FieldEvidence;
+  companyType: FieldEvidence;
+  industry: FieldEvidence[];
+  roleTitles: OpportunityRole[];
+  technicalDomains: FieldEvidence[];
+  requiredSkills: FieldEvidence[];
+  preferredSkills: FieldEvidence[];
+  eligibilityRequirements: FieldEvidence[];
+  location?: FieldEvidence;
+  workMode: FieldEvidence;
+  duration?: FieldEvidence;
+  startDate?: FieldEvidence;
+  applicationDeadline?: FieldEvidence;
+  stipend?: StipendRange;
+  applicationUrls: FieldEvidence[];
+  applicationEmails: FieldEvidence[];
+  applicationMethods: FieldEvidence[];
+  extractionConfidence: Confidence;
+  supportingEvidence: string[];
+  extractionNotes: string[];
 }
 
 export interface Opportunity extends OpportunityDraft {
@@ -27,6 +89,21 @@ export interface Opportunity extends OpportunityDraft {
   category: OpportunityType;
   contentHash: string;
   notes?: string;
+  rawText: string;
+  extractionVersion: string;
+  schemaVersion: number;
+  structured: StructuredFields;
+  userCorrections: Record<string, unknown>;
+  verificationStatus: VerificationStatus;
+  aiEnrichmentStatus: AIEnrichmentStatus;
+  aiExtractionVersion?: string;
+  aiAnalyzedAt?: string;
+  aiAnalysisStartedAt?: string;
+  aiRequestId?: string;
+  aiProvider?: string;
+  aiModel?: string;
+  aiWarnings: string[];
+  aiWarningDetails?: { severity: 'info' | 'warning' | 'error'; message: string }[];
 }
 
 export interface SaveResult {

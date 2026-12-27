@@ -1,9 +1,14 @@
-import { saveOpportunity } from '@/src/storage/opportunities';
+import { getOpportunities, recaptureOpportunity, recoverInterruptedAnalyses, saveOpportunity, updateOpportunityIf } from '@/src/storage/opportunities';
 import type { OpportunityDraft } from '@/src/types/opportunity';
+import { mergeAIExtraction } from '@/src/intelligence/mergeAI';
+import { analyzeWithBackend } from '@/src/intelligence/backendClient';
+import { warningSeverity } from '@/src/intelligence/quality';
+import { classifyLinkedInSignal, extractLinkedInCompanyCandidates, importLinkedInCompanies } from '@/src/intelligence/linkedinSignals';
 
 declare const chrome: typeof browser;
 
 export default defineBackground(() => {
+  void recoverInterruptedAnalyses();
   const enableActionSidePanel = async (): Promise<void> => {
     await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
   };
@@ -12,21 +17,60 @@ export default defineBackground(() => {
   browser.runtime.onInstalled.addListener(() => void enableActionSidePanel());
 
   browser.runtime.onMessage.addListener((message: unknown) => {
+    const recapture = message as { type?: string; id?: string; tabId?: number } | null;
+    if (recapture?.type === 'RECAPTURE_OPPORTUNITY' && typeof recapture.id === 'string' && typeof recapture.tabId === 'number') {
+      const { id, tabId } = recapture;
+      return (async () => {
+        const record = (await getOpportunities()).find(item => item.id === id);
+        if (!record?.originalUrl) return false;
+        const reply = await browser.tabs.sendMessage(tabId, { type: 'RECAPTURE_LINKEDIN_POST', originalUrl: record.originalUrl }) as { draft?: OpportunityDraft };
+        return reply?.draft ? recaptureOpportunity(id, reply.draft) : false;
+      })().catch(() => false);
+    }
     if (isCaptureMessage(message)) {
-      return saveOpportunity(message.draft);
+      return saveOpportunity(message.draft).then(async (result) => {
+        try {
+          if (result.saved && result.opportunity) {
+            const category = classifyLinkedInSignal(message.draft.text);
+            if (category !== 'Unrelated post') {
+              await importLinkedInCompanies(message.draft, extractLinkedInCompanyCandidates(message.draft), category);
+            }
+            const setting = await browser.storage.local.get('internradar_auto_ai');
+            if (setting.internradar_auto_ai === true) {
+              void analyzeStoredOpportunity(result.opportunity.id, false);
+            }
+          }
+        } catch {
+          // AI opt-in/storage failures must never turn a successful capture into a failed save.
+        }
+        return result;
+      });
     }
     if (isReinjectMessage(message)) {
-      return chrome.scripting.executeScript({
-        target: { tabId: message.tabId },
-        files: ['/content-scripts/content.js'],
-      }).then(() => ({ ok: true })).catch((caught: unknown) => ({
-        ok: false,
-        reason: caught instanceof Error ? caught.message : 'Could not reinject the LinkedIn content script.',
-      }));
+      return reinjectLinkedInContent(message.tabId);
+    }
+    if (isAIAnalyzeMessage(message)) {
+      return analyzeStoredOpportunity(message.opportunityId, message.force);
     }
     return false;
   });
 });
+
+const reinjectionsInFlight = new Map<number, Promise<{ ok: boolean; reason?: string }>>();
+
+function reinjectLinkedInContent(tabId: number): Promise<{ ok: boolean; reason?: string }> {
+  const pending = reinjectionsInFlight.get(tabId);
+  if (pending) return pending;
+  const request = chrome.scripting.executeScript({
+    target: { tabId },
+    files: ['/content-scripts/content.js'],
+  }).then(() => ({ ok: true })).catch((caught: unknown) => ({
+    ok: false,
+    reason: caught instanceof Error ? caught.message : 'Could not reinject the LinkedIn content script.',
+  })).finally(() => reinjectionsInFlight.delete(tabId));
+  reinjectionsInFlight.set(tabId, request);
+  return request;
+}
 
 function isReinjectMessage(message: unknown): message is { type: 'REINJECT_LINKEDIN_CONTENT'; tabId: number } {
   if (!message || typeof message !== 'object') return false;
@@ -38,4 +82,66 @@ function isCaptureMessage(message: unknown): message is { type: 'SAVE_OPPORTUNIT
   if (!message || typeof message !== 'object') return false;
   const candidate = message as { type?: unknown; draft?: unknown };
   return candidate.type === 'SAVE_OPPORTUNITY' && !!candidate.draft;
+}
+
+function isAIAnalyzeMessage(message: unknown): message is { type: 'AI_ANALYZE_OPPORTUNITY'; opportunityId: string; force?: boolean } {
+  if (!message || typeof message !== 'object') return false;
+  const candidate = message as { type?: unknown; opportunityId?: unknown; force?: unknown };
+  return candidate.type === 'AI_ANALYZE_OPPORTUNITY' &&
+    typeof candidate.opportunityId === 'string' &&
+    (candidate.force === undefined || typeof candidate.force === 'boolean');
+}
+
+const aiAnalysisInFlight = new Set<string>();
+
+async function analyzeStoredOpportunity(opportunityId: string, force = false): Promise<{ ok: boolean; reason?: string }> {
+  if (aiAnalysisInFlight.has(opportunityId)) {
+    return { ok: false, reason: 'AI analysis is already in progress.' };
+  }
+  aiAnalysisInFlight.add(opportunityId);
+  const requestId = crypto.randomUUID();
+
+  try {
+    const existing = await getOpportunities();
+    const opportunity = existing.find((item) => item.id === opportunityId);
+    if (!opportunity) return { ok: false, reason: 'Opportunity not found.' };
+    const inputHash = opportunity.contentHash;
+    const begun = await updateOpportunityIf(opportunityId, current =>
+      current.contentHash === inputHash && current.capture?.capturedAt === opportunity.capture?.capturedAt, (current) => ({
+      ...current, aiEnrichmentStatus: 'analyzing', aiRequestId: requestId,
+      aiAnalysisStartedAt: new Date().toISOString(), aiWarnings: [],
+    }));
+    if (!begun) return { ok: false, reason: 'The opportunity changed before analysis began. Try again.' };
+
+    const payload = await analyzeWithBackend({
+      raw_post_text: opportunity.rawText ?? opportunity.text,
+      author_metadata: { name: opportunity.authorName, profile_url: opportunity.authorProfileUrl },
+      company_metadata: { name: opportunity.companyName },
+      original_permalink: opportunity.originalUrl,
+      captured_application_links: opportunity.externalLinks ?? [],
+      deterministic_extraction: opportunity.structured as unknown as Record<string, unknown>,
+      force,
+    });
+    const applied = await updateOpportunityIf(opportunityId,
+      (current) => current.aiRequestId === requestId && current.contentHash === inputHash,
+      (current) => ({
+        ...mergeAIExtraction(current, payload.structured, payload.warnings ?? []),
+        aiWarningDetails: payload.warning_details,
+        aiEnrichmentStatus: current.capture?.completeness === 'possibly-truncated' ||
+          (payload.warning_details ?? payload.warnings?.map(message => ({ severity: warningSeverity(message) })))
+            ?.some(warning => warning.severity !== 'info') ? 'needs-review' : 'ai-enriched',
+        aiAnalyzedAt: new Date().toISOString(), aiRequestId: undefined,
+        aiProvider: payload.provider, aiModel: payload.model,
+        aiExtractionVersion: payload.extraction_version,
+      }));
+    return applied ? { ok: true } : { ok: false, reason: 'Opportunity changed or was deleted while analysis was running; the stale result was discarded.' };
+  } catch (caught) {
+    const reason = caught instanceof Error ? caught.message : 'AI analysis failed.';
+    await updateOpportunityIf(opportunityId, (current) => current.aiRequestId === requestId, (current) => ({
+      ...current, aiEnrichmentStatus: 'analysis-failed', aiRequestId: undefined, aiWarnings: [reason],
+    }));
+    return { ok: false, reason };
+  } finally {
+    aiAnalysisInFlight.delete(opportunityId);
+  }
 }

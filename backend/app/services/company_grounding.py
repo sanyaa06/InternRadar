@@ -14,6 +14,8 @@ VERSION = "company-grounding-v1"
 QUICK_LIMIT = 2
 DEEP_LIMIT = 4
 CONTACT_LIMIT = 2
+CONTACT_EMAIL_LIMIT = 2
+CONTACT_EXTENDED_LIMIT = 4
 
 
 def context(company):
@@ -25,7 +27,8 @@ def public_config(company, store=None):
     configured = bool(provider)
     prefs = store.preferences() if store else None
     return {"available": configured, "quick_limit": QUICK_LIMIT, "deep_limit": DEEP_LIMIT,
-            "contact_limit": CONTACT_LIMIT, "official_website": official_root(company.get("website")),
+            "contact_limit": CONTACT_LIMIT, "email_limit": CONTACT_EMAIL_LIMIT,
+            "extended_limit": CONTACT_EXTENDED_LIMIT, "official_website": official_root(company.get("website")),
             "daily_limit": prefs.web_daily_budget if prefs else None,
             "monthly_limit": prefs.web_monthly_budget if prefs else None}
 
@@ -33,15 +36,65 @@ def public_config(company, store=None):
 def search_plan(company, purpose):
     brand = re.sub(r'["\x00-\x1f]+', " ", company["name"]).strip()[:120]
     target = f'"{brand}"'
-    return [
-        f"{target} official website product company founders",
-        (f"{target} founders CTO engineering leadership recruiters careers professional profiles"
-         if purpose == "contacts" else f"{target} product technical docs funding engineering careers CTO"),
-        f"{target} official API documentation engineering technology",
-        f"{target} funding announcement growth company background",
-        f"{target} open engineering positions careers internships",
-        f"{target} founders CTO engineering leadership company team",
-    ]
+    size = company.get("size")
+    try:
+        size = int(size) if size is not None else None
+    except (TypeError, ValueError):
+        size = None
+    if purpose not in {"contacts", "email"}:
+        return [
+            f"{target} official website product company founders",
+            f"{target} product technical docs funding engineering careers CTO",
+            f"{target} official API documentation engineering technology",
+            f"{target} funding announcement growth company background",
+            f"{target} open engineering positions careers internships",
+            f"{target} founders CTO engineering leadership company team",
+        ]
+    if purpose == "email":
+        if size is not None and size >= 51:
+            role_queries = [
+                f"{target} careers email internship recruitment",
+                f"{target} talent acquisition technical recruiter email",
+                f"site:{hostname(company.get('website'))} careers email" if hostname(company.get('website')) else f"{target} official careers contact email",
+            ]
+        else:
+            role_queries = [
+                f"{target} careers recruitment email",
+                f"{target} founder CTO HR recruiter email",
+                f"{target} official website contact email",
+            ]
+    else:
+        role_queries = [
+            f"{target} technical co-founder CTO founder engineering lead",
+            f"{target} founder engineering team contact",
+            f"{target} careers HR recruiter talent acquisition",
+            f"{target} recruitment email internship application",
+        ]
+        if size is not None and size <= 50:
+            role_queries += [
+                f"{target} CTO engineering manager technical founder",
+                f"{target} talent acquisition recruiter HR manager",
+                f"{target} engineering hiring manager recruitment email",
+                f"{target} internship careers contact",
+            ]
+        elif size is not None and size <= 200:
+            role_queries += [
+                f"{target} technical recruiter talent acquisition",
+                f"{target} engineering hiring manager HR manager",
+                f"{target} university campus recruitment internship",
+                f"{target} careers email official contact",
+            ]
+        elif size is not None:
+            role_queries += [
+                f"{target} university recruitment technical recruiter",
+                f"{target} talent acquisition engineering hiring manager",
+                f"{target} official internship careers email",
+                f"{target} campus recruitment contact",
+            ]
+        if purpose == "contacts":
+            role_queries.insert(0, f"{target} official website product company founders")
+            role_queries.insert(1, f"{target} founders CTO engineering leadership recruiters careers professional profiles")
+    return role_queries
 
 
 def distinctive_topic(text):

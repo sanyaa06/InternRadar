@@ -1,0 +1,709 @@
+import { PanelDialog } from './PanelDialog';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import type { Application, ApplicationDraft } from '@/src/types/application';
+import { applicationLink, blankApplication } from '@/src/storage/applications';
+import { CompanyResearch, ResearchSettings } from './CompanyResearch';
+import { ContactIntelligence } from './ContactIntelligence';
+import { ComposeEmailButton } from './OutreachComposer';
+
+interface Signal {
+  id: string;
+  kind: string;
+  url: string;
+  excerpt: string;
+  published?: string;
+  freshness: string;
+  opening: boolean;
+}
+interface Company {
+  id: string;
+  name: string;
+  domain?: string;
+  description: string;
+  website?: string;
+  source_url: string;
+  location?: string;
+  remote?: string;
+  industry?: string;
+  company_status?: string;
+  founded?: number;
+  founder?: string;
+  stage?: string;
+  size?: number;
+  domains?: string[];
+  sources: string[];
+  notes: string;
+  watchlist: boolean;
+  dismissed: boolean;
+  confirmed_internship: boolean;
+  score: number;
+  technical_fit: number | null;
+  opportunity_signals: number | null;
+  outreach_suitability: number | null;
+  matching_method: string;
+  has_research: boolean;
+  coverage: number;
+  components: Record<string, number | null>;
+  reasons: string[];
+  missing: string[];
+  signals: Signal[];
+  query_relevance?: number;
+  search_rank?: number;
+  identity_review?: string;
+  match_type?: string;
+  identity_type?: string;
+  matching_evidence?: { url: string; terms: string[]; excerpt: string; source: string; cache: string; retrieved?: string }[];
+  evidence?: { id: string; field: string; url: string; excerpt: string; retrieved: string }[];
+}
+interface Run {
+  id: string; started: string; completed?: string; status: string; processed: number; discovered: number;
+  updated: number; signals: number; duplicates: number; ai_requests: number; cache_hits: number; errors: string[]; sources: string[];
+  mode?: string; searches?: number; downloads?: number; retrieved_bytes?: number; ai_deferred?: number;
+  channels?: Record<string, { status: string; candidates: number; documents?: number; cache?: string; retrieved?: string; error?: string;
+    requests?: number; successful_requests?: number; cache_hits?: number; rejected?: number; new_companies?: number; web_only_new_companies?: number; rejection_reasons?: Record<string, number>;
+    source_types?: Record<string, number>; candidate_rejected?: number; awaiting_verification?: number; stop_reason?: string }>;
+  search_id?: string; query?: string; relevant?: number; existing_matches?: number; new_matches?: number;
+  documents_retrieved?: number; web_requests?: number; coverage_notes?: string[];
+  search?: { normalized: string; variants: string[]; intent: { industry?: string; technical_domain?: string;
+    concepts: string[]; keywords: string[]; related_concepts: string[]; mandatory: Record<string, unknown>; soft: Record<string, unknown> } };
+}
+interface Source { id: string; name: string; url?: string; type: string; enabled: boolean; last_success?: string; last_error?: string }
+interface Preferences {
+  interests: string[]; stages: string[]; locations: string[]; opportunities: string[];
+  max_team_size: number; prioritize_lesser_known: boolean; exclude_dismissed: boolean; avoid_contacted: boolean;
+  scheduled: boolean; interval_hours: number; max_companies: number; max_sources: number; max_documents: number;
+  concurrency: number; timeout_seconds: number; max_bytes: number; ai_budget: number; weights: Record<string, number>;
+  search_budget: number; web_daily_budget: number; web_monthly_budget: number; candidates_per_query: number; catalog_max_bytes: number; cache_hours: number; mode: Mode; channels: Channel[];
+}
+const CHANNELS = ['search', 'event', 'directory', 'community'] as const;
+type Channel = typeof CHANNELS[number];
+const VIEWS = { results: 'Results', new: 'New', library: 'Library', watchlist: 'Watchlist' } as const;
+type View = keyof typeof VIEWS;
+type LibraryFilter = 'active' | 'internship' | 'dismissed' | 'review';
+type ProviderStatus = { providers: { id: string; available: boolean; scope?: string; reason?: string;
+  usage?: { day: number; month: number; next_request?: string; reason?: string }; daily_limit?: number; monthly_limit?: number }[] };
+type Mode = 'quick' | 'balanced' | 'deep';
+type DocumentCompany = {
+  name: string; excerpt: string; location?: string; industry?: string; stage?: string; website?: string;
+  reason?: string; confidence: string;
+};
+type SuggestedCompany = { name: string; excerpt: string; url: string };
+interface QueryRecord {
+  id: string; query: string; status: string; executed: string;
+  provider: string; run_id: string;
+  results: ({ name: string | null; title?: string; url: string; excerpt: string; kind?: string; cache?: string; retrieved?: string;
+    document_type?: string; companies?: DocumentCompany[]; review: DocumentCompany[];
+    rejected_candidates?: { name?: string; reason: string }[] } | { error: string })[];
+}
+interface ImportPreview {
+  records: { name: string; source_url: string; excerpt: string }[];
+  errors: { row: number; fields: string[] }[];
+  duplicates: number;
+}
+
+const SCORE_LABELS: Record<string, string> = {
+  technical: 'Technical relevance', signals: 'Signal strength', stage_size: 'Stage and size', location: 'Location', freshness: 'Freshness',
+};
+const PAGE = 15;
+
+async function api<T>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(`http://127.0.0.1:8000/api/v1/discovery${path}`, {
+    method, signal: signal ?? AbortSignal.timeout(8000),
+    ...(data === undefined ? {} : { body: JSON.stringify(data), headers: { 'Content-Type': 'application/json' } }),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === 'string' ? body.detail :
+      response.status === 422 ? 'Check the submitted fields. Ranking weights must sum to 100.' : `Discovery request failed (${response.status}).`);
+  }
+  return await response.json() as T;
+}
+
+function Link({ url, children }: { url?: string; children: string }) {
+  const href = applicationLink(url);
+  return href ? <a href={href} target="_blank" rel="noreferrer">{children}</a> : null;
+}
+
+export function startupDraft(company: Pick<Company, 'id' | 'name' | 'website' | 'source_url' | 'location'>): ApplicationDraft {
+  return { ...blankApplication(), startupId: company.id, company: company.name, companyWebsite: company.website,
+    originalUrl: company.source_url, location: company.location, category: 'Cold outreach', source: 'Other' };
+}
+
+function tracked(records: Application[], company: Company) {
+  return records.filter(record => record.startupId === company.id || (
+    record.companyWebsite && company.domain &&
+    new URL(record.companyWebsite).hostname.replace(/^www\./, '') === company.domain));
+}
+
+export function Discover({ records, onTrack, openCompanyId, linkedinContext }: {
+  records: Application[]; onTrack: (draft: ApplicationDraft) => void; openCompanyId?: string;
+  linkedinContext?: DiscoverLinkedInContext;
+}) {
+  const [preferences, setPreferences] = useState<Preferences>();
+  const [sources, setSources] = useState<Source[]>([]);
+  const [runs, setRuns] = useState<Run[]>([]);
+  const [pageResult, setPageResult] = useState<{ key: string; items: Company[]; total: number }>();
+  const [resultError, setResultError] = useState<{ key: string; message: string }>();
+  const [activeRunId, setActiveRunId] = useState<string>();
+  const [selectedRun, setSelectedRun] = useState<Run>();
+  const selectionVersion = useRef(0);
+  const [query, setQuery] = useState('');
+  const [view, setView] = useState<View>('results');
+  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>('active');
+  const [location, setLocation] = useState('');
+  const [stage, setStage] = useState('');
+  const [sort, setSort] = useState('relevance');
+  const [researched, setResearched] = useState(false);
+  const [page, setPage] = useState(0);
+  const [detail, setDetail] = useState<Company>();
+  const [notes, setNotes] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [notice, setNotice] = useState('');
+  const [showImport, setShowImport] = useState(false);
+  const [mode, setMode] = useState<Mode>();
+  const [channels, setChannels] = useState<Channel[]>();
+  const [scanQuery, setScanQuery] = useState('');
+  const [queries, setQueries] = useState<QueryRecord[]>([]);
+  const [suggested, setSuggested] = useState<Record<string, SuggestedCompany[]>>({});
+  const [selectedQueries, setSelectedQueries] = useState<{ runId: string; items: QueryRecord[] }>();
+  const [olderRuns, setOlderRuns] = useState<Run[]>([]);
+  const [historyOffset, setHistoryOffset] = useState(20);
+  const [historyComplete, setHistoryComplete] = useState(false);
+  const [importSource, setImportSource] = useState<{ name?: string; url?: string; excerpt?: string }>();
+  const [providerStatus, setProviderStatus] = useState<ProviderStatus>();
+  const [bulk, setBulk] = useState<ImportPreview>();
+  const lastRun = runs[0];
+  const activeRun = selectedRun?.id === activeRunId ? selectedRun : runs.find(run => run.id === activeRunId);
+  const running = lastRun?.status === 'running' || activeRun?.status === 'running';
+  const params = new URLSearchParams({ sort, limit: String(PAGE), offset: String(page * PAGE) });
+  if (view === 'results' && activeRun?.search_id) params.set('search_id', activeRun.search_id);
+  if (view === 'new' && activeRunId) params.set('new_run_id', activeRunId);
+  if (view === 'library' || view === 'watchlist') {
+    params.set('q', query); params.set('location', location); params.set('stage', stage);
+  }
+  if (view === 'watchlist') params.set('watchlist', 'true');
+  if (view === 'library' && libraryFilter !== 'active') params.set(libraryFilter, 'true');
+  if (researched) params.set('researched', 'true');
+  const listURL = view === 'results' && !activeRun?.search_id || view === 'new' && !activeRunId
+    ? '' : `/companies?${params}`;
+  const resultKey = listURL ? JSON.stringify([view, listURL, activeRun?.status, reload]) : '';
+  const currentResult = pageResult?.key === resultKey ? pageResult : undefined;
+  const currentError = resultError?.key === resultKey ? resultError.message : undefined;
+  const loading = Boolean(listURL && !currentResult && !currentError) || activeRun?.status === 'running' && (view === 'results' || view === 'new');
+  const total = currentResult?.total ?? 0;
+
+  useEffect(() => {
+    let stopped = false;
+    let poll: number | undefined;
+    const controller = new AbortController();
+    async function status() {
+      try {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
+        const [nextSources, nextRuns, nextQueries] = await Promise.all([api<Source[]>('/sources', 'GET', undefined, signal),
+          api<Run[]>('/runs', 'GET', undefined, signal), api<QueryRecord[]>('/queries', 'GET', undefined, signal)]);
+        if (stopped) return;
+        setSources(nextSources);
+        setRuns(previous => {
+          const incoming = new Set(nextRuns.map(run => run.id));
+          return [...nextRuns, ...previous.filter(run => !incoming.has(run.id))]
+            .sort((left, right) => right.started.localeCompare(left.started)).slice(0, 20);
+        });
+        if (selectionVersion.current === 0) {
+          const recent = nextRuns.find(run => run.search_id);
+          if (recent) {
+            selectionVersion.current++;
+            setActiveRunId(recent.id);
+            setScanQuery(value => value || recent.query || '');
+          }
+        }
+        setQueries(nextQueries);
+        poll = window.setTimeout(status, nextRuns[0]?.status === 'running' ? 1500 : 12000);
+      } catch {
+        if (!stopped) poll = window.setTimeout(status, 12000);
+      }
+    }
+    void api<Preferences>('/preferences', 'GET', undefined, AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]))
+      .then(value => { if (!stopped) setPreferences(value); })
+      .catch(() => { if (!stopped) setError('Discovery backend unavailable. Start FastAPI and retry.'); });
+    void status();
+    void api<NonNullable<typeof providerStatus>>('/search/status', 'GET', undefined, controller.signal)
+      .then(value => { if (!stopped) setProviderStatus(value); }).catch(() => undefined);
+    return () => { stopped = true; controller.abort(); window.clearTimeout(poll); };
+  }, []);
+
+  useEffect(() => {
+    if (!activeRunId) return;
+    const controller = new AbortController();
+    let poll: number | undefined;
+    async function updateRun() {
+      try {
+        const current = await api<Run>(`/runs/${activeRunId}`, 'GET', undefined,
+          AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]));
+        if (controller.signal.aborted) return;
+        setSelectedRun(current);
+        setRuns(previous => previous.map(run => run.id === current.id ? current : run));
+        if (current.status === 'running') poll = window.setTimeout(updateRun, 1000);
+        else {
+          const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
+          void api<ProviderStatus>('/search/status', 'GET', undefined, signal)
+            .then(value => { if (!controller.signal.aborted) setProviderStatus(value); }).catch(() => undefined);
+          void api<QueryRecord[]>(`/queries?limit=100&run_id=${current.id}`, 'GET', undefined, signal)
+            .then(value => { if (!controller.signal.aborted) setSelectedQueries({ runId: current.id, items: value }); })
+            .catch(() => undefined);
+        }
+      } catch {
+        if (!controller.signal.aborted) poll = window.setTimeout(updateRun, 4000);
+      }
+    }
+    void updateRun();
+    return () => { controller.abort(); window.clearTimeout(poll); };
+  }, [activeRunId]);
+
+  useEffect(() => {
+    if (!listURL) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api<{ items: Company[]; total: number }>(listURL, 'GET', undefined,
+        AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]))
+        .then(result => { if (!controller.signal.aborted) setPageResult({ ...result, key: resultKey }); })
+        .catch(caught => {
+          if (!controller.signal.aborted) setResultError({ key: resultKey, message: caught instanceof Error ? caught.message : 'Could not load this view.' });
+        });
+    }, 180);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [listURL, resultKey]);
+
+  useEffect(() => {
+    if (!openCompanyId) return;
+    let active = true;
+    void api<Company>(`/companies/${openCompanyId}`).then(company => {
+      if (active) { setDetail(company); setNotes(company.notes); setView('library'); }
+    }).catch(caught => { if (active) setError(caught instanceof Error ? caught.message : 'Could not open the company.'); });
+    return () => { active = false; };
+  }, [openCompanyId]);
+
+  async function action(work: () => Promise<void>) {
+    setBusy(true); setError(''); setNotice('');
+    try { await work(); }
+    catch (caught) { setError(caught instanceof Error && caught.message !== 'Failed to fetch' ? caught.message : 'Could not reach the discovery backend.'); }
+    finally { setBusy(false); }
+  }
+
+  const refresh = useCallback(() => setReload(value => value + 1), []);
+  const selectedChannels = channels ?? preferences?.channels ?? [...CHANNELS];
+  const mark = (company: Company, key: 'watchlist' | 'dismiss', enabled: boolean) => action(async () => {
+    const updated = await api<Company>(`/companies/${company.id}/${key}`, 'POST', { enabled });
+    if (detail?.id === updated.id) setDetail(updated);
+    refresh();
+  });
+  const showDetail = (company: Company) => action(async () => {
+    const value = await api<Company>(`/companies/${company.id}`);
+    setDetail(value); setNotes(value.notes);
+  });
+  function showView(next: View, run?: Run) {
+    if (next === 'results' && !run && !activeRun?.search_id) run = runs.find(item => item.search_id);
+    selectionVersion.current++;
+    setView(next);
+    setSort(next === 'results' ? 'relevance' : next === 'new' ? 'recent' : 'score');
+    setPage(0);
+    setResearched(false);
+    if (run) {
+      setSelectedRun(run);
+      setActiveRunId(run.id);
+      if (run.query) setScanQuery(run.query);
+    } else if (next === 'new' && !activeRunId && lastRun) {
+      setSelectedRun(lastRun);
+      setActiveRunId(lastRun.id);
+    }
+  }
+
+  function startSearch(refreshSources: boolean) {
+    const term = (refreshSources ? activeRun?.query : scanQuery)?.trim();
+    if (!term) return;
+    const version = ++selectionVersion.current;
+    void action(async () => {
+      const run = await api<Run>('/scan', 'POST', {
+        mode: mode ?? preferences?.mode ?? 'balanced', channels: selectedChannels, query: term, refresh: refreshSources,
+      });
+      setRuns(previous => [run, ...previous.filter(item => item.id !== run.id)]);
+      if (selectionVersion.current === version) showView('results', run);
+    });
+  }
+
+  function runDiscovery() {
+    const version = ++selectionVersion.current;
+    void action(async () => {
+      const run = await api<Run>('/scan', 'POST', { mode: mode ?? preferences?.mode ?? 'balanced', channels: selectedChannels });
+      setRuns(previous => [run, ...previous.filter(item => item.id !== run.id)]);
+      if (selectionVersion.current === version) showView('new', run);
+    });
+  }
+
+  const history = [...new Map([...runs, ...olderRuns].map(run => [run.id, run])).values()]
+    .sort((left, right) => right.started.localeCompare(left.started));
+  const displayedQueries = selectedQueries && selectedQueries.runId === activeRunId
+    ? selectedQueries.items : queries.filter(query => !activeRunId || query.run_id === activeRunId);
+  const verificationQueue = [...new Map(displayedQueries.flatMap(query => query.results.flatMap(result =>
+    'error' in result ? [] : (result.review ?? []).map(company => [
+      `${company.name.toLowerCase()}: ${result.url}`, { ...company, url: result.url },
+    ] as const),
+  ))).values()];
+  const activeLeads = (currentResult?.items ?? []).filter(company => {
+    if (view !== 'new' || !preferences?.avoid_contacted || company.watchlist) return true;
+    const dates = tracked(records, company).map(record => record.lastContactDate ?? record.firstOutreachDate ?? record.submittedDate)
+      .filter((date): date is string => Boolean(date));
+    const last = dates.sort().at(-1);
+    return !last || company.signals.some(signal => signal.published && signal.published.slice(0, 10) > last.slice(0, 10));
+  });
+
+  return <section className="discovery">
+    <div className="section-heading"><h2>Startup Radar</h2></div>
+    <form className="discovery-form" onSubmit={event => { event.preventDefault(); startSearch(false); }}>
+      <label>Search by industry, technology, or location
+        <input value={scanQuery} maxLength={220} onChange={event => setScanQuery(event.target.value)} placeholder="Small Voice AI startups in Bengaluru" required />
+      </label>
+      <div className="tracker-actions">
+        <button className="primary-button" disabled={busy || running || !scanQuery.trim()}>Search startups</button>
+        <button type="button" className="secondary-button" disabled={busy || running || !activeRun?.query}
+          onClick={() => startSearch(true)}>Refresh sources</button>
+        <button type="button" className="secondary-button" onClick={() => { setImportSource(undefined); setShowImport(value => !value); }}>{showImport ? 'Close import' : 'Import source'}</button>
+      </div>
+    </form>
+    <nav className="discovery-views" aria-label="Discovery views">
+      {(Object.keys(VIEWS) as View[]).map(item => <button key={item} type="button" aria-current={view === item ? 'page' : undefined}
+        onClick={() => showView(item)}>{VIEWS[item]}</button>)}
+    </nav>
+    <details><summary>Advanced search settings</summary><div className="tracker-filters">
+      <label>Scan mode<select value={mode ?? preferences?.mode ?? 'balanced'} onChange={event => setMode(event.target.value as Mode)}>
+        <option value="quick">Quick</option><option value="balanced">Balanced</option><option value="deep">Deep</option>
+      </select></label>
+      {CHANNELS.map(channel => <label key={channel}><input type="checkbox" checked={selectedChannels.includes(channel)} onChange={event =>
+        setChannels(event.target.checked ? [...selectedChannels, channel] : selectedChannels.filter(value => value !== channel))} /> {channel}</label>)}
+    </div><div className="tracker-actions">
+      <button className="secondary-button" disabled={busy || running || !selectedChannels.length} onClick={runDiscovery}>Run discovery scan without a query</button>
+    </div></details>
+    {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
+    {activeRun && (view === 'results' || view === 'new') && <>
+      <p aria-live="polite">{activeRun.query ? `Search “${activeRun.query}”` : 'Discovery scan'} · {activeRun.status === 'running' ? 'Retrieving sources…' :
+        activeRun.status === 'partial' ? 'Some sources unavailable' : activeRun.status} · {new Date(activeRun.started).toLocaleString()}</p>
+      {view === 'results' && activeRun.search && <details><summary>Parsed search intent</summary>
+        <p>Topics · {[...activeRun.search.intent.concepts, ...activeRun.search.intent.keywords].join(', ') || 'Company constraints only'}</p>
+        {!!activeRun.search.intent.related_concepts.length && <p>Related terms · {activeRun.search.intent.related_concepts.join(', ')}</p>}
+        <p>Required · {intentText(activeRun.search.intent.mandatory)}</p>
+        <p>Preferred · {intentText(activeRun.search.intent.soft)}</p>
+        <p>Planned query variants · {activeRun.search.variants.join(' · ') || 'External query budget disabled'}</p>
+      </details>}
+      <details><summary>Source coverage and scan diagnostics</summary>
+        <p>{activeRun.sources.length} sources selected · {activeRun.documents_retrieved ?? 0} documents or hits read · {activeRun.cache_hits} cache hits · {activeRun.web_requests ?? 0} web request attempts · {activeRun.ai_requests} AI calls</p>
+        <p>{activeRun.processed} processed · {activeRun.relevant ?? 0} query matches · {activeRun.existing_matches ?? 0} existing matches · {activeRun.discovered} new company records</p>
+        {Object.entries(activeRun.channels ?? {}).map(([channel, state]) => <div key={channel}>
+          <p>{channel} · {state.status} · {state.candidates} eligible candidates
+            {state.cache && ` · ${state.cache}`}{state.retrieved && ` · ${new Date(state.retrieved).toLocaleString()}`}{state.error && ` · ${state.error}`}</p>
+          {state.requests !== undefined && <p>
+            {state.requests} web requests attempted{state.successful_requests !== undefined && ` · ${state.successful_requests} successful`}
+            {state.new_companies !== undefined && ` · ${state.new_companies} new companies`}
+            {state.web_only_new_companies !== undefined && ` (${state.web_only_new_companies} web-only this scan)`}
+            {state.rejected !== undefined && ` · ${state.rejected} rejected documents`} · {state.cache_hits ?? 0} search cache hits
+          </p>}
+          {state.source_types && <p>{Object.entries(state.source_types).map(([type, count]) => `${count} ${type}`).join(' · ')}</p>}
+          {state.candidate_rejected !== undefined && <p>{state.candidate_rejected} company entries rejected · {state.awaiting_verification ?? 0} awaiting verification</p>}
+          {state.stop_reason && <p>{state.stop_reason}</p>}
+          {!!Object.keys(state.rejection_reasons ?? {}).length && <ul>
+            {Object.entries(state.rejection_reasons ?? {}).map(([reason, count]) => <li key={reason}>{reason} · {count}</li>)}
+          </ul>}
+        </div>)}
+      </details>
+      {activeRun.coverage_notes?.map(note => <p className="discovery-warning" key={note}>{note}</p>)}
+      {activeRun.errors.map((message, index) => <p className="discovery-warning" key={index}>{message}</p>)}
+    </>}
+    {history.length > 0 && <details><summary>Search and scan history</summary>{history.map(run => <div className="tracker-actions" key={run.id}>
+      <span>{run.query ?? 'General discovery'} · {new Date(run.started).toLocaleString()} · {run.status}</span>
+      {run.search_id && <button className="secondary-button" onClick={() => showView('results', run)}>View results</button>}
+      <button className="secondary-button" onClick={() => showView('new', run)}>View new discoveries</button>
+    </div>)}
+      {runs.length === 20 && !historyComplete && <div className="tracker-actions">
+        <button className="secondary-button" disabled={busy} onClick={() => void action(async () => {
+          const older = await api<Run[]>(`/runs?limit=20&offset=${historyOffset}`);
+          setOlderRuns(previous => [...previous, ...older]);
+          setHistoryOffset(offset => offset + older.length);
+          setHistoryComplete(older.length < 20);
+        })}>Load older searches</button>
+      </div>}
+    </details>}
+    {!!verificationQueue.length && <details><summary>Company verification queue · {verificationQueue.length} source entries</summary>
+      <ul>{verificationQueue.map(company => <li key={`${company.name}:${company.url}`}>
+        <strong>{company.name}</strong> · {company.reason} · <Link url={company.url}>Source</Link>
+        <button className="inline-action" onClick={() => {
+          setImportSource({ name: company.name, url: company.url, excerpt: company.excerpt });
+          setShowImport(true);
+        }}>Review for import</button>
+      </li>)}</ul>
+    </details>}
+    <details><summary>Search providers and executed queries</summary>
+      {providerStatus?.providers.map(provider => <p key={provider.id}>{provider.available ? provider.scope : provider.reason}
+        {provider.available && provider.usage && ` · ${provider.usage.day}/${provider.daily_limit} today · ${provider.usage.month}/${provider.monthly_limit} this month`}
+        {provider.available && provider.usage?.reason && ` · ${provider.usage.reason}`}</p>)}
+      <p>Discovery uses zero external AI calls. Company research has a separate budget.</p>
+      {displayedQueries.map(query => <details key={query.id}>
+        <summary>{query.query} · {query.provider} · {query.status} · {query.results.length} records</summary>
+        <time>{new Date(query.executed).toLocaleString()}</time>
+        {query.results.map((result, index) => {
+          if ('error' in result) return <p key={index}>{result.error}</p>;
+          const key = `${query.id}:${index}`;
+          const allowed = result.document_type && !['repository or developer profile', 'community product'].includes(result.document_type)
+            && result.excerpt && (!result.companies?.length || !!result.review?.length);
+          return <details key={key}>
+            <summary>{result.title ?? result.name ?? result.url} · {result.document_type ?? result.kind}
+              {result.companies && ` · ${result.companies.length} extracted`}</summary>
+            <p><Link url={result.url}>Open source</Link>{result.cache && ` · ${result.cache}`}</p>
+            {!!result.companies?.length && <ul>{result.companies.map(company => <li key={company.name}>
+              <strong>{company.name}</strong>{company.location && ` · ${company.location}`} · {company.excerpt}
+            </li>)}</ul>}
+            {!!result.review?.length && <ul>{result.review.map(company => <li key={company.name}>
+              <strong>{company.name}</strong> · {company.reason}
+              <button className="inline-action" onClick={() => {
+                setImportSource({ name: company.name, url: result.url, excerpt: company.excerpt });
+                setShowImport(true);
+              }}>Review for import</button>
+            </li>)}</ul>}
+            {!!result.rejected_candidates?.length && <ul>{result.rejected_candidates.map((entry, i) =>
+              <li key={i}>{entry.name && `${entry.name} · `}{entry.reason}</li>)}</ul>}
+            {!result.document_type && result.excerpt && <p>{result.excerpt}</p>}
+            {allowed && <div className="tracker-actions"><button className="secondary-button" disabled={busy} onClick={() => void action(async () => {
+              const response = await api<{ suggestions: SuggestedCompany[] }>(`/queries/${query.id}/suggest-companies`, 'POST', { document_index: index });
+              setSuggested(previous => ({ ...previous, [key]: response.suggestions }));
+            })}>Suggest companies with AI · up to 1 request</button></div>}
+            {suggested[key] && (suggested[key].length ? <ul>{suggested[key].map(item => <li key={item.name}>
+              <strong>{item.name}</strong> · {item.excerpt}
+              <button className="inline-action" onClick={() => { setImportSource(item); setShowImport(true); }}>Review for import</button>
+            </li>)}</ul> : <p>No supported excerpts suggested.</p>)}
+          </details>;
+        })}
+      </details>)}
+    </details>
+    <details><summary>Sources</summary>{sources.map(source => <p key={source.id}>
+      <Link url={source.url}>{source.name}</Link>{!source.url && source.name} · {source.type === 'manual' ? 'Manual import' :
+        !source.enabled ? 'Disabled' : source.last_success ? `Last success ${new Date(source.last_success).toLocaleString()}` : 'Ready to scan'}
+      {source.last_error && ` · ${source.last_error}`}
+    </p>)}</details>
+    {preferences && <details><summary>Discovery preferences</summary><PreferencesForm value={preferences} disabled={busy} save={value => action(async () => {
+      setPreferences(await api('/preferences', 'PUT', value)); setNotice('Preferences saved.'); refresh();
+    })} /></details>}
+    <ResearchSettings onProfileSaved={refresh} />
+    {showImport && <form className="discovery-form" key={importSource?.url ?? 'manual'} onSubmit={(event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      const values = Object.fromEntries([...fields].filter(([, value]) => value !== ''));
+      void action(async () => {
+        await api('/companies/import', 'POST', values); setShowImport(false); setImportSource(undefined); showView('library'); refresh();
+      });
+    }}>
+      <h3>Import a sourced company</h3>
+      <label>Company name<input name="name" required maxLength={120} defaultValue={importSource?.name} /></label>
+      <label>Source URL<input name="source_url" type="url" required defaultValue={importSource?.url} /></label>
+      <label>Supporting source excerpt<textarea name="excerpt" required minLength={10} maxLength={4000} defaultValue={importSource?.excerpt} /></label>
+      <label>Company website<input name="website" type="url" /></label>
+      <label>Location as published<input name="location" /></label>
+      <label>Funding stage as published<input name="stage" /></label>
+      <label>Team size as published<input name="size" type="number" min="1" /></label>
+      <label>Publication date<input name="published" type="date" /></label>
+      <details><summary>Additional sourced details</summary>
+        <label>Industry<input name="industry" /></label>
+        <label>Remote availability<input name="remote" /></label>
+        <label>Company status<input name="company_status" /></label>
+        <label>Founded year<input name="founded" type="number" min="1800" max="2100" /></label>
+        <label>Publicly listed founder<input name="founder" /></label>
+      </details>
+      <button className="primary-button" disabled={busy}>Import company</button>
+    </form>}
+    {showImport && <section className="discovery-form">
+      <label>Preview a company CSV or JSON file<input type="file" accept=".csv,.json" onChange={event => {
+        const file = event.target.files?.[0];
+        setBulk(undefined);
+        if (!file) return;
+        void action(async () => {
+          if (file.size > 250_000) throw new Error('Choose a file under 250 KB.');
+          setBulk(await api<ImportPreview>('/companies/import/preview', 'POST', {
+            format: file.name.toLowerCase().endsWith('.csv') ? 'csv' : 'json', content: await file.text(),
+          }));
+        });
+      }} /></label>
+      {bulk && <div><p>{bulk.records.length} valid rows · {bulk.duplicates} repeated rows</p>
+        {bulk.errors.map(row => <p key={row.row}>Row {row.row} · check {row.fields.join(', ')}</p>)}
+        <ul>{bulk.records.map((item, index) => <li key={index}><Link url={item.source_url}>{item.name}</Link> · {item.excerpt.slice(0, 180)}</li>)}</ul>
+        <button className="primary-button" disabled={busy || !bulk.records.length} onClick={() => void action(async () => {
+          const result = await api<{ companies: number }>('/companies/import/batch', 'POST', { records: bulk.records });
+          setBulk(undefined); setNotice(`${result.companies} company records processed.`); showView('library'); setPage(0); refresh();
+        })}>Confirm import</button></div>}
+    </section>}
+    {(view !== 'results' || activeRun?.search_id) && <div className="tracker-filters">
+      {(view === 'library' || view === 'watchlist') && <>
+        <label>Filter saved companies<input value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} /></label>
+        <label>Location<input value={location} onChange={event => { setLocation(event.target.value); setPage(0); }} /></label>
+        <label>Funding stage<input value={stage} onChange={event => { setStage(event.target.value); setPage(0); }} /></label>
+      </>}
+      {view === 'library' && <label>Library filter<select value={libraryFilter} onChange={event => { setLibraryFilter(event.target.value as LibraryFilter); setPage(0); }}>
+        <option value="active">Active companies</option><option value="internship">Confirmed internships</option><option value="dismissed">Dismissed</option><option value="review">Identity needs review</option>
+      </select></label>}
+      <label>Sort<select value={sort} onChange={event => { setSort(event.target.value); setPage(0); }}>
+        {view === 'results' && <>
+          <option value="relevance">Query relevance</option><option value="search_priority">Combined search priority</option>
+        </>}
+        <option value="score">Outreach priority</option><option value="recent">Recently discovered</option><option value="name">Company name</option>
+        <option value="technical_fit">Technical fit</option><option value="opportunity_signals">Opportunity signals</option>
+        <option value="outreach_suitability">Outreach suitability</option><option value="freshness">Evidence freshness</option>
+      </select></label>
+      <label><input type="checkbox" checked={researched} onChange={event => { setResearched(event.target.checked); setPage(0); }} /> Researched only</label>
+    </div>}
+    {currentError && <p role="alert">{currentError}</p>}
+    {loading && <p role="status">Loading {VIEWS[view].toLowerCase()}…</p>}
+    {!loading && currentResult && <p>{total} {view === 'results' ? 'query matches' : view === 'new' ? 'new records' : 'companies'}</p>}
+    {!loading && !currentError && !activeLeads.length && <p className="empty-state">{view === 'results'
+      ? !activeRun?.search_id ? 'Search startups or open a previous search.' : activeRun.status === 'failed'
+        ? 'Sources failed and no saved companies matched. See scan diagnostics.' : 'No companies matched the query in the available sources.'
+      : view === 'new' ? 'No new company records in this scan. Existing companies may be in Results.'
+      : 'No companies match these filters.'}</p>}
+    {activeLeads.map(company => <article className="opportunity-card" key={company.id}>
+      <h3>{company.name}</h3>
+      {company.identity_review && <p className="discovery-warning"><strong>Identity needs review.</strong> {company.identity_review}</p>}
+      {company.sources.every(source => source === 'show-hn') && <p>Community product lead · company identity unverified</p>}
+      <p>{company.sources.map(id => sources.find(source => source.id === id)?.name ?? id).join(' · ')}</p>
+      {company.description && <p>{evidenceText(company.description, 210)}</p>}
+      <p>{[company.industry, company.location, company.remote, company.stage, company.size && `${company.size} people`, ...company.domains ?? []].filter(Boolean).join(' · ')}</p>
+      {company.query_relevance !== undefined && <p><strong>{company.query_relevance}/100 query relevance</strong> · {company.match_type}
+        {company.search_rank !== undefined && ` · ${company.search_rank}/100 combined search priority`}</p>}
+      {company.matching_evidence?.slice(0, 1).map(evidence => <p className="discovery-match" key={evidence.url}>
+        {evidenceText(evidence.excerpt)} · <Link url={evidence.url}>Match evidence</Link> · {evidence.cache}
+        {evidence.retrieved && ` · ${new Date(evidence.retrieved).toLocaleDateString()}`}
+      </p>)}
+      <p>Technical fit {company.technical_fit ?? 'unknown'} · Opportunity signals {company.opportunity_signals ?? 'unknown'} · Outreach suitability {company.outreach_suitability ?? 'unknown'}</p>
+      {company.confirmed_internship && <p>Internship advertised in source</p>}
+      {company.has_research && <p>Research report available</p>}
+      {tracked(records, company).length > 0 && <p>{tracked(records, company).length} tracked</p>}
+      <div className="tracker-actions">
+        <Link url={company.website}>Website</Link><Link url={company.source_url}>View source</Link>
+        <button className="secondary-button" disabled={busy} onClick={() => void showDetail(company)}>View company</button>
+        <button className="secondary-button" disabled={busy} onClick={() => void mark(company, 'watchlist', !company.watchlist)}>{company.watchlist ? 'Remove from watchlist' : 'Watchlist'}</button>
+        <button className="secondary-button" disabled={busy} onClick={() => void mark(company, 'dismiss', !company.dismissed)}>{company.dismissed ? 'Restore' : 'Dismiss'}</button>
+        <button className="primary-button" onClick={() => onTrack(startupDraft(company))}>Track outreach</button>
+        <ComposeEmailButton context={{ company: company.name, companyId: company.id, startupId: company.id, advertised: Boolean(company.confirmed_internship), purpose: company.confirmed_internship ? 'Advertised internship' : 'Speculative outreach' }} />
+      </div>
+    </article>)}
+    <div className="tracker-actions">
+      {page > 0 && <button className="secondary-button" onClick={() => setPage(page - 1)}>Previous page</button>}
+      {(page + 1) * PAGE < total && <button className="secondary-button" onClick={() => setPage(page + 1)}>Next page</button>}
+    </div>
+    {detail && <PanelDialog titleId="company-detail-title" onDismiss={() => { setDetail(undefined); setNotice(''); }}>
+      <section className="modal">
+      <div className="dialog-heading">
+        <h2 id="company-detail-title">{detail.name}</h2>
+        <button className="icon-button" aria-label="Close company details" onClick={() => { setDetail(undefined); setNotice(''); }}>×</button>
+      </div>
+      {detail.identity_review && <p className="discovery-warning"><strong>Identity needs review.</strong> {detail.identity_review}</p>}
+      {detail.description && <p>{evidenceText(detail.description)}</p>}
+      <p>{[detail.industry, detail.location, detail.remote, detail.stage, detail.size && `${detail.size} people`, ...detail.domains ?? []].filter(Boolean).join(' · ')}</p>
+      {(detail.company_status || detail.founded || detail.founder) && <p>{[
+        detail.company_status, detail.founded && `Founded ${detail.founded}`, detail.founder && `Source lists founder ${detail.founder}`,
+      ].filter(Boolean).join(' · ')}</p>}
+      <p>Missing information · {detail.missing.join(', ') || 'None of the tracked fields'}</p>
+      <div className="tracker-actions"><Link url={detail.website}>Company website</Link><Link url={detail.source_url}>Latest source</Link></div>
+      <p>Sources · {detail.sources.join(', ')}</p>
+      <p>Technical fit {detail.technical_fit ?? 'unknown'} · Opportunity signals {detail.opportunity_signals ?? 'unknown'} · Outreach suitability {detail.outreach_suitability ?? 'unknown'} · {detail.matching_method}</p>
+      <dl className="tracker-stats">{Object.entries(detail.components).map(([key, value]) =>
+        <div key={key}><dt>{SCORE_LABELS[key] ?? key}</dt><dd>{value ?? 'Unknown'}</dd></div>)}</dl>
+      <h3>Signal timeline</h3>
+      {[...detail.signals].sort((a, b) => (b.published ?? '').localeCompare(a.published ?? '')).map(signal => <div key={signal.id}>
+        <p>{signal.kind} · {signal.published?.slice(0, 10) ?? 'Undated'} · {signal.freshness}</p>
+        <blockquote>{signal.excerpt}</blockquote><Link url={signal.url}>Signal source</Link>
+      </div>)}
+      <details><summary>Supporting evidence</summary>{dedupeEvidence(detail.evidence ?? []).map(item => <div key={item.id}>
+        <p>{item.field}</p><blockquote>{item.excerpt}</blockquote><Link url={item.url}>Evidence source</Link>
+      </div>)}</details>
+      <CompanyResearch key={detail.id} companyId={detail.id} onComplete={refresh} />
+      <ContactIntelligence key={`contacts-${detail.id}`} draft={{ ...startupDraft(detail), startupId: detail.id }} records={records}
+        onTrack={application => { setDetail(undefined); onTrack(application); }} />
+      <label>Personal notes<textarea value={notes} maxLength={6000} onChange={event => setNotes(event.target.value)} /></label>
+      {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
+      <div className="tracker-actions">
+        <button className="primary-button" disabled={busy} onClick={() => void action(async () => {
+          setDetail(await api(`/companies/${detail.id}/notes`, 'PUT', { notes })); setNotice('Notes saved.');
+        })}>Save notes</button>
+        
+      </div>
+    </section></PanelDialog>}
+  </section>;
+}
+
+function evidenceText(excerpt: string, limit = Infinity) {
+  const content = excerpt.startsWith('|') ? excerpt.split('|').map(part => part.trim()).filter(Boolean).join(' · ') : excerpt;
+  return content.length > limit ? content.slice(0, limit).replace(/\s+\S*$/, '') + '…' : content;
+}
+
+function intentText(fields: Record<string, unknown>) {
+  return Object.entries(fields).map(([key, value]) => {
+    const display = key === 'location' && value && typeof value === 'object' && 'name' in value
+      ? value.name : Array.isArray(value) ? value.join(', ') : value === true ? 'yes' : value;
+    return `${key.replaceAll('_', ' ')} ${String(display)}`;
+  }).join(' · ') || 'None specified';
+}
+
+function dedupeEvidence(evidence: NonNullable<Company['evidence']>) {
+  const unique = new Map<string, NonNullable<Company['evidence']>[number]>();
+  for (const item of evidence) {
+    const key = JSON.stringify([item.url, item.excerpt.replace(/\s+/g, ' ').trim()]);
+    const previous = unique.get(key);
+    unique.set(key, previous ? { ...previous, field: [...new Set([...previous.field.split(' · '), item.field])].join(' · ') } : item);
+  }
+  return [...unique.values()];
+}
+
+function PreferencesForm({ value, disabled, save }: { value: Preferences; disabled: boolean; save: (value: Preferences) => Promise<void> }) {
+  return <form className="discovery-form" key={JSON.stringify(value)} onSubmit={event => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const next = { ...value };
+    for (const key of ['locations', 'interests', 'stages', 'opportunities'] as const) next[key] =
+      String(form.get(key) ?? '').split(',').map(item => item.trim()).filter(Boolean);
+    for (const key of ['max_team_size', 'interval_hours', 'max_companies', 'max_sources', 'max_documents', 'concurrency', 'timeout_seconds', 'max_bytes',
+      'search_budget', 'web_daily_budget', 'web_monthly_budget', 'candidates_per_query', 'catalog_max_bytes', 'cache_hours'] as const) next[key] = Number(form.get(key));
+    next.mode = String(form.get('mode')) as Mode;
+    next.channels = CHANNELS.filter(channel => form.has(`channel-${channel}`));
+    for (const key of ['scheduled', 'prioritize_lesser_known', 'exclude_dismissed', 'avoid_contacted'] as const) next[key] = form.has(key);
+    next.weights = Object.fromEntries(Object.keys(value.weights).map(key => [key, Number(form.get(key))]));
+    void save(next);
+  }}>
+    {([['interests', 'Technical interests'], ['locations', 'Preferred locations'], ['stages', 'Funding stages'], ['opportunities', 'Preferred opportunities']] as const)
+      .map(([key, label]) => <label key={key}>{label}<input name={key} defaultValue={value[key].join(', ')} /></label>)}
+    <div className="tracker-filters">
+      <label>Default mode<select name="mode" defaultValue={value.mode}><option value="quick">Quick</option>
+        <option value="balanced">Balanced</option><option value="deep">Deep</option></select></label>
+      {([['max_team_size', 'Preferred maximum team size', 1, 10000], ['interval_hours', 'Scan interval in hours', 1, 168],
+        ['max_companies', 'Companies per scan', 1, 40], ['max_documents', 'Source items per scan', 1, 50],
+        ['max_sources', 'Channels per scan', 1, 5], ['search_budget', 'Queries per provider per scan', 0, 12],
+        ['web_daily_budget', 'Tavily daily request cap', 0, 100], ['web_monthly_budget', 'Tavily monthly request cap', 0, 1000],
+        ['candidates_per_query', 'Candidates per search query', 1, 20],
+        ['catalog_max_bytes', 'Catalog and RSS byte cap', 100000, 8000000], ['cache_hours', 'Cache hours', 1, 72],
+        ['concurrency', 'Concurrent requests', 1, 4], ['timeout_seconds', 'Request timeout seconds', 2, 15],
+        ['max_bytes', 'Maximum response bytes', 4096, 512000]] as const)
+        .map(([key, label, min, max]) => <label key={key}>{label}<input type="number" name={key} min={min} max={max} required defaultValue={value[key]} /></label>)}
+      {Object.entries(value.weights).map(([key, weight]) => <label key={key}>{SCORE_LABELS[key]} weight<input name={key} type="number" min="0" max="100" required defaultValue={weight} /></label>)}
+    </div>
+    {CHANNELS.map(channel => <label key={channel}><input type="checkbox" name={`channel-${channel}`} defaultChecked={value.channels.includes(channel)} /> Default {channel} channel</label>)}
+    {([['scheduled', 'Enable local scheduled scans'], ['prioritize_lesser_known', 'Prefer lesser-known companies'],
+      ['exclude_dismissed', 'Hide dismissed companies'], ['avoid_contacted', 'Hide contacted companies until a new dated signal appears']] as const)
+      .map(([key, label]) => <label key={key}><input type="checkbox" name={key} defaultChecked={value[key]} /> {label}</label>)}
+    <p>Scheduled scans require the backend and computer to stay running. Scans use zero external AI calls.</p>
+    <button className="primary-button" disabled={disabled}>Save preferences</button>
+  </form>;
+}
+
+export interface DiscoverLinkedInContext {
+  postText?: string;
+  postUrl?: string;
+  author?: string;
+  publishedAt?: string;
+  signalCategory?: string;
+  evidence?: string[];
+}

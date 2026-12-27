@@ -13,7 +13,8 @@ Semantic rules:
 - Treat recruiters as recruiters, not necessarily hiring organizations.
 - "Google Forms" is an application platform, not evidence Google is hiring.
 - "Microsoft Excel" or "AWS experience" is not evidence that those companies are hiring.
-- Hashtags do not establish the hiring organization.
+- Hashtags are weak topic tags, not proof of internal technology, engineering requirements or an active vacancy. Mark hashtag-derived values low confidence and never populate hiring_company_name from hashtags.
+- Keep the subject company distinct from the hiring organization and author employer.
 - Unfamiliar companies are not automatically startups.
 - Do not invent company size, funding, legitimacy, dates, job titles, or eligibility.
 - Only create role titles supported by the text.
@@ -25,7 +26,8 @@ Semantic rules:
 - An application URL needs explicit application context. Technology names and documentation links do not qualify. Preserve explicit DM and comment instructions in application_methods.
 - A normalized technical domain may use different wording from its supporting quotation. Mark its method as derived when applicable.
 - Omit missing fields entirely. Do not emit placeholder strings, zero amounts, or evidence objects for unknown values.
-- For opportunity_category, use one of: Internship opening, Job opening, Startup announcement, Funding announcement, Hiring signal, Networking opportunity, Other.
+- For opportunity_category, use one of: Internship opening, Technical experience, Future hiring intention, Job opening, Startup announcement, Funding announcement, Hiring signal, Networking opportunity, Other.
+- Historical or completed internship experience is Technical experience, not Internship opening. Only use Internship opening for an active, explicit vacancy and application instruction.
 - Every non-null value must include direct quoted supporting evidence from the raw post or supplied metadata.
 - URLs and email addresses must come only from supplied captured application links or raw post text.
 

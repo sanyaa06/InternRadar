@@ -15,12 +15,12 @@ USER_AGENT = "InternRadarResearch"
 PAGE_BYTES = 192_000
 ROBOTS_BYTES = 32_000
 RELEVANT = re.compile(r"^/(?:products?|platform|solutions?|about(?:-us)?|careers?|jobs|docs|developers?|api)(?:/[a-z0-9_-]+)?/?$", re.I)
-CONTACT_PAGES = re.compile(r"^/(?:about(?:-us)?|team|leadership|contact(?:-us)?|careers?|jobs|docs)(?:/[a-z0-9_-]+)?/?$", re.I)
+CONTACT_PAGES = re.compile(r"^/(?:about(?:-us)?|team|our-team|people|leadership|contact(?:-us)?|careers?|jobs|human-resources|hr|university-recruiting|campus-recruiting|internships?)(?:/[a-z0-9_-]+)?/?$", re.I)
 BLOCKED = ("linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "github.com", "notion.site")
 
 
 class Page(HTMLParser):
-    SKIP = {"script", "style", "template", "noscript", "svg", "footer", "form", "nav", "aside", "header"}
+    SKIP = {"script", "style", "template", "noscript", "svg", "form", "nav", "aside", "header"}
     BLOCK = {"p", "h1", "h2", "h3", "li", "div", "section", "article", "br"}
 
     def __init__(self, html):
@@ -140,7 +140,7 @@ async def collect_pages(website, mode, *, transport=None, resolver=public_addres
                 if url.scheme == "https" and url.netloc == host and not url.query and pattern.fullmatch(url.path):
                     choices.append(url.path)
             # Follow only a few explicitly linked same-host product/about/careers/documentation pages.
-            preferred = ("/team", "/leadership", "/contact", "/careers") if contact_pages else ("/product", "/platform", "/solutions")
+            preferred = ("/team", "/leadership", "/people", "/contact", "/careers", "/jobs", "/internships", "/hr") if contact_pages else ("/product", "/platform", "/solutions")
             priority = lambda path: (not path.startswith(preferred), path)
             permitted = [path for path in sorted(set(choices), key=priority) if allowed_by_robots(robots, origin + path)]
             if contact_pages:

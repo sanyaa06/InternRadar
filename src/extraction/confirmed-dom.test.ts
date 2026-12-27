@@ -18,6 +18,15 @@ const confirmedFixture = `
 </main>`;
 
 describe('confirmed LinkedIn DOM structure', () => {
+  it('reads expanded text and paragraph breaks at each capture', () => {
+    const post = document.createElement('article');
+    post.innerHTML = '<span data-testid="expandable-text-box"><strong>Internship</strong><button aria-expanded="false">See more</button></span>';
+    expect(extractLinkedInPost(post).capture?.completeness).toBe('possibly-truncated');
+    post.querySelector('span')!.innerHTML = '<h3>Internship</h3><p>First line</p><p>Apply by email.</p>';
+    const draft = extractLinkedInPost(post);
+    expect(draft.capture?.completeness).toBe('complete');
+    expect(draft.text).toMatch(/Internship\n+First line\n+Apply by email\./);
+  });
   beforeEach(() => {
     document.body.innerHTML = confirmedFixture;
   });

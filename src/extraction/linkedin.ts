@@ -149,9 +149,17 @@ export function extractLinkedInPost(post: Element): OpportunityDraft {
   const textElement = post.matches(CONFIRMED_POST_TEXT_SELECTOR)
     ? post
     : post.querySelector(CONFIRMED_POST_TEXT_SELECTOR);
-  const rawText = textElement instanceof HTMLElement
-    ? textElement.innerText?.trim() ? textElement.innerText : textElement.textContent
-    : textElement?.textContent;
+  const readBody = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
+    if (!(node instanceof Element) || node.matches('button, [role="button"], script, style, [data-internradar-capture-button]')) return '';
+    if (node.matches('br')) return '\n';
+    const children = Array.from(node.childNodes).map(readBody).join('');
+    return node.matches('p, div, li, h1, h2, h3, h4') ? `\n${children}\n` : children;
+  };
+  const rawText = textElement ? readBody(textElement) : undefined;
+  const collapsed = Array.from(post.querySelectorAll('button')).some(button =>
+    /(?:see|show) more/i.test(button.getAttribute('aria-label') ?? button.textContent ?? '') &&
+    (textElement?.contains(button) || button.getAttribute('aria-expanded') === 'false'));
   const text = rawText
     ? rawText.replace(/\u00a0/g, ' ').replace(/[\t ]+/g, ' ').replace(/ *\n */g, '\n').trim()
     : firstText(post, [
@@ -218,8 +226,15 @@ export function extractLinkedInPost(post: Element): OpportunityDraft {
   }
 
   const sourcePageUrl = getSourcePageUrl();
+  const linkLabels = Object.fromEntries(Array.from(textElement?.querySelectorAll<HTMLAnchorElement>('a[href]') ?? [])
+    .flatMap(anchor => {
+      const url = normalizedHref(anchor);
+      const label = cleanText(anchor.textContent);
+      return url && label ? [[url, label]] : [];
+    }));
 
   const anchorLinks = Array.from(post.querySelectorAll<HTMLAnchorElement>('a[href]'))
+    .filter(anchor => !anchor.closest('[class*="comments-comment"], [class*="social-details"], [class*="reactions"]'))
     .map(normalizedHref)
     .filter((href): href is string => Boolean(href))
     .filter((href) => {
@@ -253,7 +268,10 @@ export function extractLinkedInPost(post: Element): OpportunityDraft {
     originalUrl: originalUrl || undefined,
     sourcePageUrl,
     externalLinks: externalLinks.length ? externalLinks : undefined,
+    linkLabels,
     publishedAt,
+    capture: { characterCount: text.length, capturedAt: new Date().toISOString(),
+      completeness: collapsed ? 'possibly-truncated' : textElement && text ? 'complete' : 'unknown' },
   };
 }
 

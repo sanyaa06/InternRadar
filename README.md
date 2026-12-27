@@ -1,49 +1,214 @@
-# InternRadar — Phase 1
+# InternRadar — Phase 5
 
-InternRadar is a personal Chrome extension for capturing LinkedIn opportunities and saving them locally. Phase 1 includes the side panel, Radar/Saved views, individual LinkedIn post capture, manual capture, rule-based classification, and duplicate detection.
+InternRadar is a personal Chrome extension that captures individual LinkedIn opportunities, stores them locally, performs deterministic extraction, and can optionally enrich one saved opportunity at a time through a local FastAPI/Gemini backend.
+
+AI enrichment is opt-in and disabled by default. Capture, editing, search, deletion, and deterministic extraction continue to work if the backend is offline, unconfigured, rate-limited, or returns invalid output.
 
 ## Requirements
 
 - Node.js 20+
 - npm
+- Python 3.11+
 - Google Chrome
+- A Gemini API key only for live AI analysis
 
-## Setup
+## Extension setup
 
 ```bash
 npm install
-npm run dev
-```
-
-Open `chrome://extensions`, enable Developer mode, click **Load unpacked**, and select `.output/chrome-mv3-dev`.
-
-For a production build:
-
-```bash
-npm run build
-```
-
-Load `.output/chrome-mv3` as an unpacked extension.
-
-## Using Phase 1
-
-1. Open a LinkedIn feed post.
-2. Click the **Capture** button attached to an individual post, or open the InternRadar side panel and use **Capture current post**.
-3. If LinkedIn's DOM cannot be read reliably, use **Manual capture** and enter the post text and URL.
-4. Open the **Saved** tab to search, filter, edit, or delete captures.
-
-## Testing
-
-```bash
-npm run test
 npm run compile
+npm run test
 npm run build
 ```
 
-Unit tests cover classification and duplicate URL/content detection.
+Open `chrome://extensions`, enable Developer mode, choose **Load unpacked**, and select `.output/chrome-mv3`. After rebuilding, click the extension's reload button and reopen the side panel. For development, run `npm run dev` and load `.output/chrome-mv3-dev`.
 
-## Phase 1 scope
+## Backend setup on macOS
 
-Included: LinkedIn individual-post capture, manual fallback, Chrome local storage, classification, duplicate detection, and placeholders for Tracker, Inbox, and Insights.
+```bash
+cd backend
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+cp .env.example .env
+```
 
-Not included: Gmail monitoring, external AI APIs, authentication, FastAPI backend, automated scrolling, bulk scraping, and automated messaging.
+Edit `backend/.env` and replace the placeholder:
+
+```dotenv
+GEMINI_API_KEY=your-real-key-here
+GEMINI_MODEL=gemini-2.5-flash
+```
+
+The model is configurable without source changes. Use a Gemini model available to your account. Start the local-only service:
+
+```bash
+cd backend
+source .venv/bin/activate
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Verify it with `curl http://127.0.0.1:8000/health`. Health checks do not require an API key.
+
+## AI workflow
+
+Save an opportunity first, open **Saved**, and click **AI** on its card. A completed or review-needed item can be force-reanalyzed with the same action. Statuses are: not analyzed, queued/analyzing, AI enriched, needs review, and analysis failed. Evidence and warnings are shown on the card.
+
+The **Automatic AI enrichment** setting is disabled by default. Enabling it affects only newly captured opportunities; existing saved records are never uploaded automatically.
+
+The hybrid pipeline keeps deterministic URL, email, stipend, date, and duration parsing; uses AI for contextual semantic fields; validates quoted evidence against captured input; preserves manual corrections; and discards stale responses when an opportunity changes or is deleted.
+
+## Application tracker
+
+Choose **Track application** in **Saved**, select the advertised roles you want to track, and review the prefilled information. Each selected role creates its own application starting at **Shortlisted** by default. If a duplicate warning appears, check the existing record before choosing **Create anyway**.
+
+Use **Tracker → Add application** for a manual application, referral, or cold outreach. You can start with incomplete information. Open **View details** to edit contacts, dates, priority, notes, tags, and your resume version label. Use the status picker to update a stage and **Record activity** to log an outreach, response, or other event. The Tracker supports search, combined filters, archive and restore, and confirmed permanent deletion.
+
+Set a follow-up date or use the optional seven-day suggestion after recording a submission or first outreach. Follow-ups become due on their scheduled local date and overdue the following day. **Complete follow-up** clears the schedule and records the activity. Unsent applications with an expired application deadline show an overdue indicator. Interviews use the local date and time entered in the form.
+
+### Storage and correspondence boundary
+
+Applications use the versioned `internradar_applications` key in Chrome local storage. Each application embeds its own append-only activity history. The repository serializes mutations and uses a Chrome Web Lock across extension pages. Edit revisions catch stale forms. Deleting an application removes its history in the same write.
+
+An application has its own ID and may carry a source opportunity ID and role ID. Tracked fields are copied at creation. Reanalysis and deletion of the source leave the application and its copied details available. Tracker data stays local and is available while the analysis server is offline.
+
+The application repository is the future correspondence integration boundary. The model reserves Gmail thread and message IDs, recruiter addresses, external correspondence IDs, and a last-correspondence timestamp. Matching can also use company domains, role titles, job references, and submission or outreach dates.
+
+## Startup Radar
+
+Start the backend and open **Discover**. Choose channels and a scan mode, optionally enter a query such as `Bengaluru document automation startups`, and choose **Run discovery scan**.
+
+- **Search** runs targeted lexical searches over the live [AI Post India company catalog](https://aipost.in/developers/). Results can match part of the technical query and an explicit city must match a sourced city. This is catalog search with a defined corpus.
+- **Event** reads the publisher's funding RSS feed and matches individual company headlines to that catalog. It preserves the published date, link, headline, and explicit round amount where available. The evidence is a publisher report.
+- **Directory** retrieves relevant Indian companies from the same catalog. Use **Import source** to add other directories, accelerator portfolios, or company announcements. CSV and JSON bulk imports require a preview and a separate confirmation. The minimum columns or object keys are `name`, `source_url`, and `excerpt`.
+- **Community** uses the [official Hacker News API](https://github.com/HackerNews/API#ask-show-and-job-stories) to find Show HN posts with a named product and standalone website. The feed labels them as unverified product leads.
+
+Use **Import source** to enter a company, public source URL, and supporting excerpt from a directory or announcement. The importer stores that URL as a reference. YC India and the Blume portfolios are manual sources. Arbitrary careers URLs and the Blume news RSS feed are not enabled for automated scanning.
+
+Use **Research company** to inspect sources, signal dates, scoring components and evidence, and write notes. Save promising companies to your watchlist, dismiss irrelevant ones, or open **Track outreach** to create a Shortlisted Tracker record with its own copy of the company details.
+
+Default ranking weights are 35% technical relevance, 30% signal strength, 15% team-size and stage fit, 10% location, and 10% freshness. Unknown inputs contribute no points and reduce coverage where applicable. Scores estimate outreach priority. Confirmed internship labels require an explicit, dated opening in the supplied evidence. The freshness window is 60 days.
+
+**Discovery preferences** are stored in the backend. Scheduled scans are off by default. If enabled, scans run daily by default while the backend and computer are running. The local SQLite file defaults to `internradar-discovery.sqlite3` beside the configured AI cache, and can be set with `INTERNRADAR_DISCOVERY_DB`. The database stores companies, source identities, evidence, signals, preferences, source status, runs, and optional enrichment cache entries.
+
+Quick scans use the first selected channel. All discovery modes use zero external AI calls. Catalog, RSS, and query caches expire after their configured period. Earlier SQLite records migrate in place.
+
+Discovery grounding is disabled. Google documents the Gemini Search tool, but the configured Gemini key alone does not establish a free-only account or quota. The catalog and RSS channels work without a key, billing, or a generation call.
+
+Automatic discovery uses the documented API and dataset paths with verified TLS, public address checks and redirects disabled. Source and model URLs are references.
+
+To run the separately enabled public-source smoke test from the repository root:
+
+```bash
+INTERNRADAR_RUN_LIVE_DISCOVERY=1 backend/.venv/bin/python -m pytest backend/tests/test_discovery.py -q -k live_show_hn
+```
+
+Open `/docs` on the local backend for the discovery API. Phase 4B adds scan options to `POST /api/v1/discovery/scan`, search availability and local budget status at `GET /api/v1/discovery/search/status`, query history at `GET /api/v1/discovery/queries`, and preview and batch routes under `/api/v1/discovery/companies/import`.
+
+### Technical fit and explicit company research
+
+Use **Technical profile and AI budgets** in Discover to enter your own skills, preferences, and projects. Local concept matching maps related expressions such as SRE and incident investigation to infrastructure. The feed shows technical fit, opportunity signals, and outreach suitability separately. Scores describe relevance, and missing hiring evidence stays unknown.
+
+**View company** opens stored evidence and cached reports. **AI Research** is the explicit generation action. Quick permits one successful generation and up to two attempts. Deep has at most four total attempts and works through product, signals, approved profile fit, and evidence critique. Exact excerpts support factual sections, and evidence-linked engineering opportunities and outreach advice are marked as inferences. The report records why entries were dropped using fixed diagnostic labels. Public professional names are shown only when the source excerpt includes the name and role. A report uses only the optional profile excerpt you review and approve. The rest of the profile stays local.
+
+Before starting research, you can opt in to checking public pages on the saved company website. InternRadar checks robots directives and reads the homepage plus a small number of explicitly linked pages on the same HTTPS host. Quick reads at most two HTML pages and Deep reads at most four. Retrieval uses public-address checks, TLS, byte and time limits, and a 24-hour cache. A blocked, redirected, or inaccessible site leaves the report based on stored evidence. The report shows which source scope it used.
+
+#### Provider setup
+
+1. Open [Groq Cloud API Keys](https://console.groq.com/keys) in a Free Plan account and create a key. Keep billing and paid service upgrades disabled.
+2. Add these settings to `backend/.env` and restart Uvicorn. Check the [Groq model list](https://console.groq.com/docs/models) and [structured outputs documentation](https://console.groq.com/docs/structured-outputs) before selecting another model.
+
+```dotenv
+GROQ_API_KEY=your_key_here
+GROQ_MODEL=openai/gpt-oss-20b
+RESEARCH_GROQ_FREE_ONLY=1
+RESEARCH_DEFAULT_PROVIDER=auto
+```
+
+For optional Gemini research, set `RESEARCH_GEMINI_FREE_ONLY=1` only after verifying your project has billing disabled. `RESEARCH_GEMINI_MODEL` can override the normal Gemini model for research. The flags record your confirmation and do not inspect billing. Existing LinkedIn analysis uses its own settings. Automatic provider selection only considers explicitly confirmed providers. The backend reserves estimated tokens and a request slot before each attempt, then records reported usage, failures, and cooldowns. Local budgets are UTC-day counters and cannot report provider quota.
+
+#### Optional offline embeddings
+
+The synonym fallback ships with the extension backend. To enable local embeddings, use a macOS Python environment supported by PyTorch and Sentence Transformers, such as Python 3.11 or 3.12 on Apple Silicon. Install the backend requirements and `sentence-transformers` in that environment. Explicitly download the [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) model, selecting its tokenizer, configs, modules and `model.safetensors` rather than every weight format. The safetensors weights are about **91 MB**, plus dependencies and tokenizer files. Point `INTERNRADAR_LOCAL_EMBED_MODEL` at that absolute directory and start Uvicorn in the same environment. The backend uses local-only CPU inference and caches vectors by content and model version. The first local scoring pass can be slower while it fills the cache.
+
+To set up the optional environment from `backend`, with Python 3.12 installed:
+
+```bash
+python3.12 -m venv .venv-embeddings
+.venv-embeddings/bin/python -m pip install -r requirements.txt sentence-transformers huggingface-hub
+.venv-embeddings/bin/hf download sentence-transformers/all-MiniLM-L6-v2 \
+  --local-dir /private/tmp/internradar-minilm \
+  --include '*.json' 'vocab.txt' 'model.safetensors' '1_Pooling/*'
+INTERNRADAR_LOCAL_EMBED_MODEL=/private/tmp/internradar-minilm \
+  .venv-embeddings/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Use a persistent model directory if you want to keep the weights across system temporary-file cleanup.
+
+Research endpoints are grouped under `/api/v1/profile`, `/api/v1/ai/providers`, `/api/v1/ai/usage`, and `/api/v1/discovery/companies/{company_id}/research`. Reports, budgets and usage are stored in the startup database. To explicitly authorize a synthetic provider smoke test, set `INTERNRADAR_RUN_LIVE_RESEARCH` to `groq` or `gemini` and run `backend/.venv/bin/python -m pytest backend/tests/test_company_research.py -q -k live_research`.
+
+## Tests
+
+```bash
+npm run compile
+npm run test
+npm run build
+python3 -m pytest backend/tests -q
+```
+
+Normal tests use mock providers and need no API key. The live smoke test is deliberately skipped unless both credentials and explicit opt-in are present:
+
+```bash
+cd backend
+INTERNRADAR_RUN_LIVE_AI=1 python -m pytest tests/test_live_gemini.py -q -m live
+```
+
+This sends content to Gemini and should only be run intentionally.
+
+## Professional contact intelligence
+
+Open a company in **Discover**, expand **Contact intelligence**, and choose **Find relevant people**. Standard discovery first looks for role-backed people and company channels in saved evidence and research. Optional checkboxes allow it to reuse linked Tracker contacts and check the official website. Neither option makes external AI calls.
+
+Official retrieval checks robots directives and considers at most four HTTPS pages on the verified company host, including relevant team, contact, and careers links it finds on the homepage. It pins the connection to a checked public IP and verifies TLS against the original hostname. Cross-host links, redirects, sign-in walls, and unsupported pages are skipped. The discovery cache keeps website content hashes and extracted professional fields for 24 hours. **Refresh contacts** can recheck the site after a short cooldown.
+
+Company inboxes are listed separately. Person-level contact details require an explicit association in published evidence or user input. The **Search LinkedIn manually** link opens a search in Chrome and is separate from sourced profile links. Relevance scores prioritize roles such as technical leadership at earlier-stage companies and consider evidence freshness and prior outreach. They do not estimate reply probability or establish hiring responsibility.
+
+You can add or edit a professional contact, save it, add notes, or explicitly merge duplicates. **Track outreach** copies selected contacts into a Shortlisted application and retains their company and contact IDs. Contact removal leaves application snapshots intact. The versioned startup database stores contacts, company channels, and contact runs. Contact removal keeps hashed matching markers to prevent immediate rediscovery.
+
+**Analyze contact relevance** is a separate optional action. It uses the existing free-only provider settings and research budgets, allows at most one successful generation, and receives an approved profile excerpt only if you explicitly select it. It interprets published roles and suggests internship outreach angles. AI does not supply names, profiles, or emails. Company details, contact editing and ranking, and Tracker handoff continue to work without provider credentials.
+
+## Privacy and security
+
+The Gemini key stays in `backend/.env`; it is not bundled into the extension, browser storage, requests, or logs. AI analysis sends only the selected saved opportunity text and relevant captured metadata, deterministic results, and application links to the configured external Gemini provider. It does not send cookies, LinkedIn authentication tokens, complete feeds, browsing history, or unrelated saved opportunities.
+
+## Troubleshooting
+
+- **Backend offline:** start Uvicorn and confirm `/health`; ordinary extension features still work.
+- **AI not configured:** set `GEMINI_API_KEY` in `backend/.env`, then restart Uvicorn.
+- **Quota/rate-limit error:** wait or review Gemini quota; retry remains manual and bounded.
+- **Analysis failed or interrupted:** use AI again; service-worker restart recovery marks interrupted work as failed instead of leaving it stuck.
+- **Chrome does not show changes:** rebuild, reload the unpacked extension, and reopen the side panel.
+- **Port changed:** the extension currently expects `http://127.0.0.1:8000`; keep the documented host/port unless updating the client and manifest together.
+
+InternRadar stores application records locally. Gmail composition, read-only OAuth, sent-message matching, reply monitoring, contact discovery, and synchronization are implemented for local use. Live Gmail authorization and mailbox behavior must still be verified by the user. Resume matching and notifications remain future work.
+
+### Gmail setup
+
+Gmail uses the local FastAPI backend and macOS Keychain. OAuth credentials are never bundled into the extension.
+
+1. In Google Cloud Console, create or select a project and enable the Gmail API.
+2. Configure the OAuth consent screen for a personal External app, add a test user for the Gmail account, and keep the app in Testing until it is verified.
+3. Create a Desktop app OAuth client. The backend uses `http://127.0.0.1:8000/api/v1/gmail/oauth/callback` for the loopback callback.
+4. Open `chrome://extensions`, enable Developer mode, copy the extension ID, and set `GMAIL_EXTENSION_ID` in `backend/.env`.
+5. Add `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, and `GMAIL_EXTENSION_ID`. Restart FastAPI.
+6. Open InternRadar → Inbox → Connect Gmail, approve the read-only Gmail scope, and use Sync Gmail manually.
+
+```dotenv
+GMAIL_CLIENT_ID=your-desktop-oauth-client-id.apps.googleusercontent.com
+GMAIL_CLIENT_SECRET=your-desktop-oauth-client-secret
+GMAIL_EXTENSION_ID=32_character_extension_id
+GMAIL_EMAIL_AI_ALLOWED=0
+```
+
+Set `GMAIL_EMAIL_AI_ALLOWED=1` only after verifying that the selected AI provider does not train on or retain email data. Incoming Gmail content is never sent to AI automatically. The Gmail cache and refresh credential remain protected in the local SQLite database and macOS Keychain respectively.

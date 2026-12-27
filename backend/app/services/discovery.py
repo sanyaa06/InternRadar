@@ -165,7 +165,7 @@ class DiscoveryStore:
 
     def initialize(self):
         with self.connect() as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] > 5:
+            if db.execute("PRAGMA user_version").fetchone()[0] > 6:
                 raise RuntimeError("Unsupported discovery database version")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS preferences (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
@@ -231,7 +231,14 @@ class DiscoveryStore:
                     PRIMARY KEY(provider,day));
                 CREATE TABLE IF NOT EXISTS search_provider_state (
                     provider TEXT PRIMARY KEY, next_request TEXT NOT NULL, reason TEXT);
-                PRAGMA user_version=5;
+                CREATE TABLE IF NOT EXISTS gmail_state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS gmail_sessions (id TEXT PRIMARY KEY, opened TEXT NOT NULL, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS gmail_messages (
+                    account TEXT NOT NULL, id TEXT NOT NULL, thread_id TEXT NOT NULL, dated TEXT NOT NULL, data TEXT NOT NULL,
+                    PRIMARY KEY(account,id));
+                CREATE INDEX IF NOT EXISTS gmail_message_date ON gmail_messages(account,dated DESC);
+                CREATE INDEX IF NOT EXISTS gmail_message_thread ON gmail_messages(account,thread_id);
+                PRAGMA user_version=6;
             """)
 
     def preferences(self, update=None):
