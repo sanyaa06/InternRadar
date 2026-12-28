@@ -1,16 +1,18 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { PanelDialog } from './PanelDialog';
+import { FixedActionFooter } from '@/src/ui/Primitives';
+import { openWorkspace } from '@/src/ui/navigation';
 import { createDraft, gmailCompose, outreachApi, outreachDrafts, PURPOSES, recipients, templateDraft,
   type ComposeContext, type OutreachDraft } from '@/src/storage/outreach';
 
-const OpenComposer = createContext<(context?: ComposeContext, drafts?: boolean) => void>(() => undefined);
+const OpenComposer = createContext<(context?: ComposeContext, drafts?: boolean, draftId?: string) => void>(() => undefined);
 export const useComposer = () => useContext(OpenComposer);
 
 export function OutreachProvider({children}: {children: ReactNode}) {
-  const [open, setOpen] = useState<{context: ComposeContext; drafts: boolean}>();
-  return <OpenComposer.Provider value={(context = {}, drafts = false) => setOpen({context, drafts})}>
+  const [open, setOpen] = useState<{context: ComposeContext; drafts: boolean; draftId?: string}>();
+  return <OpenComposer.Provider value={(context = {}, drafts = false, draftId) => setOpen({context, drafts, draftId})}>
     {children}
-    {open && <Composer context={open.context} startWithDrafts={open.drafts} onClose={() => setOpen(undefined)} />}
+    {open && <Composer key={open.draftId ?? 'compose'} context={open.context} startWithDrafts={open.drafts} draftId={open.draftId} onClose={() => setOpen(undefined)} />}
   </OpenComposer.Provider>;
 }
 
@@ -19,7 +21,7 @@ export function ComposeEmailButton({context, label = 'Compose email'}: {context:
   return <button type="button" className="secondary-button" onClick={() => open(context)}>{label}</button>;
 }
 
-function Composer({context, startWithDrafts, onClose}: {context: ComposeContext; startWithDrafts: boolean; onClose: () => void}) {
+function Composer({context, startWithDrafts, draftId, onClose}: {context: ComposeContext; startWithDrafts: boolean; draftId?: string; onClose: () => void}) {
   const [draft, setDraft] = useState(() => createDraft(context));
   const [saved, setSaved] = useState<OutreachDraft[]>([]);
   const [dirty, setDirty] = useState(false);
@@ -47,10 +49,21 @@ function Composer({context, startWithDrafts, onClose}: {context: ComposeContext;
   }
   useEffect(() => {
     let current = true;
-    void outreachDrafts.list().then(items => { if (current) setSaved(items); })
+    const refresh = (restore = false) => void outreachDrafts.list().then(items => {
+      if (!current) return;
+      setSaved(items);
+      if (restore && draftId) {
+        const draft = items.find(item => item.id === draftId);
+        if (draft) setDraft(draft);
+        else setError('This saved draft is no longer available.');
+      }
+    })
       .catch(() => { if (current) setError('Saved drafts could not be loaded.'); });
-    return () => { current = false; };
-  }, []);
+    const update = (changes: Record<string, unknown>) => { if (changes.internradar_outreach_drafts) refresh(); };
+    browser.storage.onChanged.addListener(update);
+    refresh(true);
+    return () => { current = false; browser.storage.onChanged.removeListener(update); };
+  }, [draftId]);
   useEffect(() => {
     setShare(false); setEmailConsent(false); setEmailPreview('');
     if (draft.mode !== 'ai') return;
@@ -64,7 +77,9 @@ function Composer({context, startWithDrafts, onClose}: {context: ComposeContext;
   }, [draft.mode, draft.replyId, draft.id]);
 
   async function save(value = draft) {
-    setDraft(await outreachDrafts.save(value)); setSaved(await outreachDrafts.list()); setDirty(false);
+    const saved = await outreachDrafts.save(value);
+    setDraft(saved); setSaved(await outreachDrafts.list()); setDirty(false);
+    return saved;
   }
   const allowReplace = () => !(draft.subject || draft.body) || window.confirm('Replace the current subject and body?');
   function close() { if (!dirty || window.confirm('Close without saving these edits?')) onClose(); }
@@ -84,6 +99,12 @@ function Composer({context, startWithDrafts, onClose}: {context: ComposeContext;
         <h2 id="outreach-composer-title">{draft.company ? `Compose email · ${draft.company}` : 'Compose email'}</h2>
         <button className="icon-button" type="button" aria-label="Close composer" onClick={close}>×</button>
       </div>
+      {window.location.pathname !== '/workspace.html' && <button type="button" className="text-button" disabled={busy}
+        onClick={() => void action(async () => {
+          const saved = await save();
+          await openWorkspace({ page: 'Inbox', composer: true, draft: saved.id });
+          onClose();
+        })}>Continue in workspace</button>}
       <details open={showDrafts} onToggle={event => setShowDrafts(event.currentTarget.open)}><summary>Saved drafts ({saved.length})</summary>
         {saved.map(item => <div className="tracker-actions" key={item.id}>
           <span>{item.subject || item.company || 'Untitled draft'} · {new Date(item.updatedAt).toLocaleDateString()}</span>
@@ -100,12 +121,13 @@ function Composer({context, startWithDrafts, onClose}: {context: ComposeContext;
           }}>Delete</button>
         </div>)}
       </details>
+      {draft.contact && <p className="muted">Contact · {draft.contact}{draft.contactRole ? ` · ${draft.contactRole}` : ''}</p>}
       <label>Composition mode<select value={draft.mode} onChange={event => patch({mode: event.target.value as OutreachDraft['mode']})}>
         <option value="manual">Write my own</option><option value="template">Use a reusable template</option>
         <option value="ai">AI-personalized email</option>
       </select></label>
       <label>Purpose<select value={draft.purpose} onChange={event => patch({purpose: event.target.value as OutreachDraft['purpose']})}>
-        {PURPOSES.map(value => <option key={value}>{value}</option>)}
+        {PURPOSES.map(value => <option key={value} disabled={value === 'Follow-up introduction after applying' && !draft.applicationConfirmed}>{value}</option>)}
       </select></label>
       {draft.recipients && draft.recipients.length > 1 && <label>Suggested recipient<select value={draft.recipients.includes(draft.to) ? draft.to : ''}
         onChange={event => patch({to: event.target.value})}>
@@ -123,7 +145,9 @@ function Composer({context, startWithDrafts, onClose}: {context: ComposeContext;
         {!!draft.linkedinEvidence?.length && <p>Supporting evidence · {draft.linkedinEvidence.join(' · ')}</p>}
         <p>Original post text is treated as untrusted source context. It will only be used when you generate an AI draft.</p>
       </details>}
-      {draft.mode === 'ai' && <details open><summary>Draft context and consent</summary>
+      {draft.mode === 'ai' && <details><summary>AI generation and consent</summary>
+        {draft.applicationPlatform && <p>{draft.applicationPlatform} · {draft.applicationConfirmed ? 'Application confirmed in Tracker' : 'Application unconfirmed'}</p>}
+        {draft.vacancyEvidence && <details><summary>Vacancy evidence included on generation</summary><blockquote>{draft.vacancyEvidence}</blockquote></details>}
         <label>Provider<select value={provider} onChange={event => setProvider(event.target.value)}><option value="auto">Automatic · free-only</option><option value="groq">Groq</option><option value="gemini">Gemini</option></select></label>
         <label>Availability to include<input value={availability} onChange={event => setAvailability(event.target.value)} placeholder="Optional. Sent only when you generate." /></label>
         {!!profile?.profile.research_excerpt && <><blockquote>{profile.profile.research_excerpt}</blockquote>
@@ -135,7 +159,10 @@ function Composer({context, startWithDrafts, onClose}: {context: ComposeContext;
             if (allowReplace()) void action(async () => {
               const value = await outreachApi<{subject: string; body: string; cache_hit: boolean}>('/draft', 'POST', {
                 company: draft.company, company_id: draft.companyId, role: draft.role, contact: draft.contact,
-                contact_role: draft.contactRole, advertised: draft.advertised ?? false, email_purpose: draft.purpose,
+                contact_role: draft.contactRole, advertised: draft.advertised ?? false,
+                email_purpose: draft.purpose === 'Follow-up introduction after applying' && !draft.applicationConfirmed ? 'Speculative outreach' : draft.purpose,
+                application_confirmed: draft.applicationConfirmed ?? false, application_platform: draft.applicationPlatform ?? '',
+                vacancy_evidence: draft.vacancyEvidence?.slice(0, 1500) ?? '',
                 availability, provider, share_profile: share, profile_hash: share ? profile?.excerpt_hash : undefined,
                 linkedin_post_text: draft.linkedinPostText ?? '', linkedin_post_url: draft.linkedinPostUrl ?? '',
                 linkedin_author: draft.linkedinAuthor ?? '', linkedin_published_at: draft.linkedinPublishedAt ?? '',
@@ -154,7 +181,7 @@ function Composer({context, startWithDrafts, onClose}: {context: ComposeContext;
       {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
       {syncPending && <div className="tracker-actions"><button className="secondary-button" disabled={busy}
         onClick={() => void action(async () => { await registerSession(syncPending); setSyncPending(undefined); })}>Retry saving the Gmail matching session</button></div>}
-      <div className="tracker-actions">
+      <FixedActionFooter>
         <button className="secondary-button" disabled={busy} onClick={() => void action(async () => { await save(); setNotice('Draft saved locally.'); })}>Save draft</button>
         <button className="secondary-button" disabled={busy} onClick={() => void action(async () => {
           await navigator.clipboard.writeText(`Subject: ${draft.subject}\n\n${draft.body}`); setNotice('Draft copied.');
@@ -170,7 +197,7 @@ function Composer({context, startWithDrafts, onClose}: {context: ComposeContext;
           catch { setError('Gmail opened. The matching session could not be saved to the backend.'); }
           setNotice(compose.clipboard ? 'Message copied. Paste it into Gmail, then review and send manually.' : 'Gmail opened. Review and send manually.');
         })}>Open in Gmail</button>
-      </div>
+      </FixedActionFooter>
     </section>
   </PanelDialog>;
 }

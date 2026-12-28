@@ -1,6 +1,7 @@
 """Explicit, bounded public company search. Shared by research and contact discovery."""
 import asyncio
 import re
+from datetime import datetime
 from urllib.parse import urlsplit
 from dataclasses import asdict
 
@@ -107,6 +108,11 @@ def resolve_website(company, hits):
     website = official_root(company.get("website"))
     if website:
         return website, None
+    supported = website_candidates(company, hits)
+    return supported[0] if len(supported) == 1 else (None, None)
+
+
+def website_candidates(company, hits):
     names = context(company)
     description = company_excerpt(company.get("description"), names, title=company.get("source_title") or "")
     identity_hints = " ".join([description, company.get("industry") or ""])
@@ -129,12 +135,11 @@ def resolve_website(company, hits):
         if trusted_link or corroborated_topic:
             supported.setdefault(host, (site, {"url": hit.url,
                 "corroboration": trusted_link.url if trusted_link else company.get("source_url"), "retrieved": hit.retrieved}))
-    if len(supported) == 1:
-        return next(iter(supported.values()))
-    return None, None
+    return list(supported.values())
 
 
-async def collect_grounding(store, company, purpose, cap):
+async def collect_grounding(store, company, purpose, cap, *, queries=None, allow_live=None, charge=None,
+                            exclude_domains=(), accept_url=None, diagnostics=False):
     provider = configured_providers().get("tavily")
     output = {"credits": 0, "cache_hits": 0, "queries": [], "warnings": [], "sources": [], "hits": [],
               "website": official_root(company.get("website")), "website_evidence": None}
@@ -143,15 +148,27 @@ async def collect_grounding(store, company, purpose, cap):
         return output
     prefs = store.preferences()
     limits = FetchLimits(documents=6, concurrent=1, max_bytes=prefs.max_bytes, timeout=min(prefs.timeout_seconds, 8))
-    queries = search_plan(company, purpose)[:cap]
+    queries = (search_plan(company, purpose) if queries is None else queries)[:cap]
     hits = {}
     live = 0
     for query in queries:
-        key = digest(VERSION, provider.id, provider.version, normalize(query), limits.documents, "page=0")
+        rejected = []
+        parts = (VERSION, provider.id, provider.version, normalize(query), limits.documents, "page=0")
+        key = digest(*parts, exclude_domains) if exclude_domains else digest(*parts)
         _, cached = store.cache_snapshot(key, prefs.cache_hours)
         if cached is None:
+            if allow_live and not allow_live():
+                output["queries"].append({"query": query, "status": "investigation-budget-exhausted"})
+                output["warnings"].append("Investigation search allowance exhausted.")
+                break
             if live:
                 await asyncio.sleep(provider.spacing)
+            elif allow_live:
+                state = store.provider_usage(provider.id)
+                if state["next_request"] and not state["reason"]:
+                    delay = (datetime.fromisoformat(state["next_request"]) - now()).total_seconds()
+                    if 0 < delay <= provider.spacing:
+                        await asyncio.sleep(delay)
             blocked = store.reserve_provider_request(provider.id, prefs.web_daily_budget, prefs.web_monthly_budget, provider.spacing)
             if blocked:
                 output["queries"].append({"query": query, "status": blocked})
@@ -160,8 +177,14 @@ async def collect_grounding(store, company, purpose, cap):
                 break
             live += 1
             output["credits"] += 1
+            if charge:
+                charge()
             try:
-                values = await provider.search(query, limits.documents, limits)
+                values = (await provider.search(query, limits.documents, limits, exclude_domains=exclude_domains)
+                          if exclude_domains else await provider.search(query, limits.documents, limits))
+                if accept_url:
+                    rejected = [{"url": hit.url, "reason": "Restricted or unsupported source"} for hit in values if not accept_url(hit.url)]
+                    values = [hit for hit in values if accept_url(hit.url)]
                 cached = [asdict(hit) for hit in values]
                 store.discovery_cache(key, prefs.cache_hours, cached)
                 store.record_source(provider.id)
@@ -176,8 +199,15 @@ async def collect_grounding(store, company, purpose, cap):
         else:
             output["cache_hits"] += 1
             status = "cached"
-        output["queries"].append({"query": query, "status": status, "results": len(cached)})
+        entry = {"query": query, "status": status, "results": len(cached) + len(rejected)}
+        if diagnostics:
+            entry["sources"] = [{"url": item["url"], "title": item["title"]} for item in cached
+                                if not accept_url or accept_url(item["url"])]
+            entry["rejected"] = rejected
+        output["queries"].append(entry)
         for payload in cached:
+            if accept_url and not accept_url(payload["url"]):
+                continue
             previous = hits.get(payload["url"])
             if previous is None or len(payload["excerpt"]) > len(previous.excerpt):
                 hits[payload["url"]] = SearchHit(**payload)

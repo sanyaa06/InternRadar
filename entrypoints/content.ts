@@ -1,4 +1,4 @@
-import paperForest from '@/src/ui/paper-forest.css?raw';
+import theme from '@/src/ui/denim-espresso.css?raw';
 import inlineCaptureStyles from '@/src/ui/inline-capture.css?raw';
 import {
   extractLinkedInPost,
@@ -37,9 +37,9 @@ export default defineContentScript({
     // Chrome invalidated during an extension reload.
     removeInternRadarDomArtifacts();
     const captureSheet = new CSSStyleSheet();
-    captureSheet.replaceSync(paperForest + inlineCaptureStyles);
+    captureSheet.replaceSync(theme + inlineCaptureStyles);
     const tokens = captureSheet.cssRules[0] as CSSStyleRule;
-    const pickerAccent = tokens.style.getPropertyValue('--accent').trim();
+    const pickerAccent = tokens.style.getPropertyValue('--primary').trim();
     document.adoptedStyleSheets.push(captureSheet);
     state.__internradarContentReady = true;
     let disposed = false;

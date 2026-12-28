@@ -1,0 +1,120 @@
+@import "../../src/ui/denim-espresso.css";
+
+/* Chrome sizes the native popup from its document before React renders. */
+html[data-surface="popup"] {
+  --popup-width: 360px;
+  font: 13px/1.4 system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  color: var(--text-primary);
+  background: var(--background);
+}
+
+html[data-surface="popup"],
+html[data-surface="popup"] body,
+html[data-surface="popup"] #root {
+  width: var(--popup-width);
+  min-width: var(--popup-width);
+  margin: 0;
+}
+
+.quick-capture, .quick-capture * { box-sizing: border-box; }
+.quick-capture { width: 100%; padding: 12px; }
+.quick-capture h1, .quick-capture h2, .quick-capture p { margin: 0; }
+.quick-capture p { overflow-wrap: anywhere; }
+
+.quick-capture header, .quick-capture .section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.quick-capture .brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--primary);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.quick-capture button {
+  appearance: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.quick-capture button:disabled { cursor: default; opacity: .55; }
+.quick-capture button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.quick-capture button svg { flex: none; }
+.quick-capture .icon-button {
+  display: grid;
+  flex: 0 0 32px;
+  height: 32px;
+  padding: 0;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--primary);
+}
+
+.quick-source {
+  margin-block: 10px 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-secondary);
+}
+.quick-source .eyebrow, .quick-capture .muted { color: var(--text-secondary); font-size: 12px; }
+.quick-source h1 { margin-block: 2px 6px; font-size: 18px; line-height: 1.2; white-space: nowrap; }
+.quick-source .primary-button { margin-top: 6px; }
+.quick-capture [role="alert"] { margin-block: 8px; color: var(--error); font-size: 12px; }
+.quick-capture .section-heading { margin-bottom: 4px; }
+.quick-capture .section-heading h2 { font-size: 14px; }
+.quick-capture .text-button {
+  border: 0;
+  background: transparent;
+  padding: 4px 0;
+  color: var(--primary);
+  font-weight: 600;
+}
+.quick-capture .text-button:hover { text-decoration: underline; }
+
+.quick-capture .compact-list { list-style: none; margin: 0; padding: 0; }
+.quick-capture .compact-list li { border-bottom: 1px solid var(--border); }
+.quick-capture .compact-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  padding: 7px 2px;
+  text-align: start;
+  background: transparent;
+}
+.quick-capture .row-summary { display: grid; gap: 1px; min-width: 0; }
+.quick-capture .row-summary > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.quick-capture .row-summary > span { color: var(--text-secondary); font-size: 12px; }
+.quick-capture .compact-row:hover, .quick-capture .icon-button:hover { background: var(--surface-hover); }
+
+.quick-footer { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 10px; }
+.quick-capture .primary-button, .quick-capture .secondary-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.quick-capture .primary-button { color: var(--primary-foreground); background: var(--primary); border-color: var(--primary); }
+.quick-capture .primary-button:hover:enabled { background: var(--primary-hover); }
+.quick-capture .secondary-button:hover:enabled { background: var(--accent-soft); }

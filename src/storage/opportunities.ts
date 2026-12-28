@@ -1,4 +1,5 @@
 import type { Opportunity, OpportunityDraft, SaveResult } from '../types/opportunity';
+import { wellfoundListingKey } from '../intelligence/sourceCapture';
 import { classifyOpportunity } from '../utils/classify';
 import { contentHash, isDuplicate, normalizePostUrl } from '../utils/duplicates';
 import { EXTRACTION_VERSION, extractStructuredOpportunity } from '../intelligence/extractOpportunity';
@@ -9,7 +10,9 @@ const STORAGE_KEY = 'internradar_opportunities';
 let storageMutationQueue: Promise<unknown> = Promise.resolve();
 
 function serializedMutation<T>(operation: () => Promise<T>): Promise<T> {
-  const run = storageMutationQueue.then(operation, operation);
+  // The workspace, side panel and service worker can write the same records.
+  const mutate = async (): Promise<T> => navigator.locks ? await navigator.locks.request(STORAGE_KEY, operation) : await operation();
+  const run = storageMutationQueue.then(mutate, mutate);
   storageMutationQueue = run.then(() => undefined, () => undefined);
   return run;
 }
@@ -27,11 +30,19 @@ export async function saveOpportunity(draft: OpportunityDraft): Promise<SaveResu
   return serializedMutation(async () => {
     const existing = await getOpportunities();
     const capturedAt = new Date().toISOString();
-    const originalUrl = draft.originalUrl?.trim() ? normalizePostUrl(draft.originalUrl) : undefined;
+    const manualSource = Boolean(draft.captureType && draft.source && draft.source !== 'LinkedIn');
+    const originalUrl = draft.originalUrl?.trim()
+      ? manualSource ? draft.originalUrl.trim() : normalizePostUrl(draft.originalUrl)
+      : undefined;
     const hash = contentHash(draft.text);
 
-    if (isDuplicate(existing, { originalUrl, contentHash: hash })) {
-      return { saved: false, duplicate: true };
+    const listing = draft.source === 'Wellfound' && originalUrl ? wellfoundListingKey(originalUrl) : undefined;
+    const duplicate = existing.find(item => listing && item.originalUrl && wellfoundListingKey(item.originalUrl) === listing || (manualSource
+      ? Boolean(originalUrl && (item.sourcePageUrl ?? item.originalUrl) === (draft.sourcePageUrl ?? originalUrl)
+        && (!draft.selectionText || !item.selectionText || item.contentHash === hash))
+      : isDuplicate([item], { originalUrl, contentHash: hash })));
+    if (duplicate) {
+      return { saved: false, duplicate: true, opportunity: duplicate };
     }
 
     const normalizedDraft = {
@@ -42,17 +53,38 @@ export async function saveOpportunity(draft: OpportunityDraft): Promise<SaveResu
       companyCandidates: extractLinkedInCompanyCandidates(draft),
     };
     const structured = extractStructuredOpportunity(normalizedDraft);
+    const userCorrections: Opportunity['userCorrections'] = {};
+    if (draft.sourceRole) {
+      structured.roleTitles = [{ id: 'source-role', title: draft.sourceRole, confidence: 'high',
+        evidence: [draft.sourceRole], method: 'manual' }];
+    }
+    if (draft.selectionText) {
+      const manual = (value: string) => ({ value, confidence: 'high' as const, evidence: [value], method: 'manual-correction' });
+      const skills = (value?: string) => (value ?? '').split(',').map(item => item.trim()).filter(Boolean).map(manual);
+      structured.hiringCompanyName = draft.companyName ? manual(draft.companyName) : undefined;
+      structured.location = draft.location ? manual(draft.location) : undefined;
+      structured.workMode = manual(draft.workMode || 'unknown');
+      structured.duration = draft.sourceDuration ? manual(draft.sourceDuration) : undefined;
+      structured.applicationEmails = draft.sourceApplicationEmail ? [manual(draft.sourceApplicationEmail)] : [];
+      if (!structured.skillGroups?.length) structured.requiredSkills = skills(draft.technicalSkills);
+      structured.preferredSkills = skills(draft.sourcePreferredSkills);
+      for (const field of ['hiringCompanyName', 'roleTitles', 'location', 'workMode', 'duration', 'applicationEmails', 'requiredSkills', 'preferredSkills'] as const) {
+        userCorrections[field] = structured[field] ?? null;
+      }
+    }
     const opportunity: Opportunity = {
       ...normalizedDraft,
       id: crypto.randomUUID?.() ?? `${Date.now()}-${hash}`,
       capturedAt,
-      category: classifyOpportunity(draft.text),
+      category: draft.selectionText ? draft.employmentType === 'Internship' ? 'Internship opening' : 'Job opening'
+        : draft.source === 'Wellfound' ? draft.employmentType === 'Internship' ? 'Internship opening' : draft.employmentType === 'Full-time' ? 'Job opening' : 'Other'
+        : classifyOpportunity(draft.text),
       contentHash: hash,
       rawText: draft.text,
       extractionVersion: EXTRACTION_VERSION,
       schemaVersion: OPPORTUNITY_SCHEMA_VERSION,
       structured,
-      userCorrections: {},
+      userCorrections,
       verificationStatus: 'unverified',
       aiEnrichmentStatus: 'not-analyzed',
       aiWarnings: [],

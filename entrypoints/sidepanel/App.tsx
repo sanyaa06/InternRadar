@@ -1,12 +1,12 @@
 import { PanelDialog } from './PanelDialog';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bookmark, ChartNoAxesColumn, Inbox, Radar as RadarIcon, Search, Trash2,
+  ArrowUpRight, Bookmark, Inbox, Radar as RadarIcon, Search, Trash2,
   Pencil, Plus, RefreshCw, CheckCircle2, AlertCircle,
 } from 'lucide-react';
 import type { Opportunity, OpportunityType } from '@/src/types/opportunity';
 import { OPPORTUNITY_TYPES } from '@/src/types/opportunity';
-import { deleteOpportunity, getOpportunities, reprocessStoredOpportunity, saveOpportunity, updateOpportunity } from '@/src/storage/opportunities';
+import { deleteOpportunity, getOpportunities, reprocessStoredOpportunity, saveOpportunity, updateOpportunity, updateOpportunityIf } from '@/src/storage/opportunities';
 import {
   createPickerActivationMessage,
   createPickerCancellationMessage,
@@ -19,14 +19,24 @@ import { filterAndSortOpportunities } from '@/src/intelligence/search';
 import { checkBackendHealth } from '@/src/intelligence/backendClient';
 import { formatStipend, publicUrl, warningSeverity } from '@/src/intelligence/quality';
 import { ApplicationEditor, Tracker, useApplications } from './Tracker';
-import { Discover } from './Discover';
+import { Discover, startupDraft } from './Discover';
+import { WellfoundAssistant } from './WellfoundAssistant';
+import { ASSISTANT_HANDOFF, openWorkspace, popupSource, readRoute, routeQuery,
+  type AssistantHandoff, type CompanyTab, type Destination, type Route } from '@/src/ui/navigation';
+import { CaptureRows } from '@/src/ui/CaptureRows';
+import { IconButton } from '@/src/ui/Primitives';
+import { WorkspaceNav, Today, ContactsLibrary, WorkspaceSettings } from './WorkspaceViews';
+import { extractSelection, PENDING_SELECTION, type PendingSelection } from '@/src/intelligence/selectionCapture';
+import { isValidAdvertisedRoleTitle } from '@/src/intelligence/extractOpportunity';
 import type { ApplicationDraft } from '@/src/types/application';
 import { GmailInbox } from './GmailInbox';
 import { ComposeEmailButton, useComposer } from './OutreachComposer';
 import { classifyLinkedInSignal, extractLinkedInCompanyCandidates, importLinkedInCompanies,
   type ImportedLinkedInCompany, type LinkedInCompanyCandidate } from '@/src/intelligence/linkedinSignals';
+import { radarCapture, buildManualCaptureDraft, classifyEmployment, importCapturedCompany, isSupportedCaptureUrl, wellfoundListingKey,
+  type SourceCaptureDraft, type CaptureType, type EmploymentType } from '@/src/intelligence/sourceCapture';
 
-type TabName = 'Radar' | 'Saved' | 'Tracker' | 'Discover' | 'Inbox' | 'Insights';
+type TabName = Destination;
 
 type ConnectionState = 'checking' | 'connected' | 'disconnected' | 'not-linkedin';
 
@@ -56,22 +66,51 @@ interface ExtractionResponse {
 const tabs: { name: TabName; icon: typeof RadarIcon }[] = [
   { name: 'Radar', icon: RadarIcon },
   { name: 'Saved', icon: Bookmark },
-  { name: 'Tracker', icon: CheckCircle2 },
   { name: 'Discover', icon: Search },
+  { name: 'Tracker', icon: CheckCircle2 },
   { name: 'Inbox', icon: Inbox },
-  { name: 'Insights', icon: ChartNoAxesColumn },
 ];
 
 const EMPTY_DRAFT = { text: '', authorName: '', companyName: '', originalUrl: '' };
+const selectionReviewKey = (id: string) => `internradar_selection_review:${id}`;
 
-export default function App() {
+export default function App({ workspace = false }: { workspace?: boolean }) {
   const openComposer = useComposer();
-  const [tab, setTab] = useState<TabName>('Radar');
+  const [initialRoute] = useState(() => readRoute(window.location.search, workspace ? 'Today' : 'Radar'));
+  const [tab, setTab] = useState<TabName>(initialRoute.page);
+  const [opportunityId, setOpportunityId] = useState(initialRoute.opportunity);
+  const [applicationId, setApplicationId] = useState(initialRoute.application);
+  const [companyTab, setCompanyTab] = useState<CompanyTab>(initialRoute.companyTab ?? 'Overview');
+  const [sourceFilter, setSourceFilter] = useState('All');
+  const [employmentFilter, setEmploymentFilter] = useState('All');
+  const [signalFilter, setSignalFilter] = useState('All');
+  const seenHandoff = useRef('');
+  const openedComposer = useRef(false);
+  const content = useRef<HTMLElement>(null);
   const [opportunities, setOpportunities] = useState<Opportunity[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
+  const [activeUrl, setActiveUrl] = useState(initialRoute.listing);
+  const activePage = useRef("");
+  const revision = useRef(0);
+  const radar = activeUrl === undefined ? undefined : radarCapture(activeUrl);
+  const [savedCapture, setSavedCapture] = useState<Opportunity>();
   const [manualOpen, setManualOpen] = useState(false);
+  const [manualCapture, setManualCapture] = useState<SourceCaptureDraft>(() => buildManualCaptureDraft(''));
+  const [selection, setSelection] = useState<PendingSelection>();
+  const [selectionDraft, setSelectionDraft] = useState<SourceCaptureDraft>();
+  const [selectionSaving, setSelectionSaving] = useState(false);
+  const [selectionAI, setSelectionAI] = useState(false);
+  const [selectionProvider, setSelectionProvider] = useState<'gemini' | 'groq'>('gemini');
+  const [selectionConsent, setSelectionConsent] = useState(false);
+  const showingSelection = Boolean(selectionDraft);
+  const selectionDetails = useMemo(() => showingSelection && selection?.text ? extractSelection(selection) : undefined, [selection, showingSelection]);
+  const universalCapture = selectionDraft ?? manualCapture;
+  const setUniversalCapture = (update: SourceCaptureDraft | ((draft: SourceCaptureDraft) => SourceCaptureDraft)) => {
+    if (selectionDraft) setSelectionDraft(current => current && (typeof update === 'function' ? update(current) : update));
+    else setManualCapture(update);
+  };
   const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'All' | OpportunityType>('All');
@@ -84,8 +123,22 @@ export default function App() {
   const [tracking, setTracking] = useState<Opportunity | null>(null);
   const [startupOutreach, setStartupOutreach] = useState<ApplicationDraft>();
   const [importedCompanies, setImportedCompanies] = useState<ImportedLinkedInCompany[]>([]);
-  const [openCompanyId, setOpenCompanyId] = useState<string>();
+  const [openCompanyId, setOpenCompanyId] = useState(initialRoute.company);
   const applicationState = useApplications();
+  const navigate = (route: Route) => {
+    setTab(route.page);
+    setOpenCompanyId(route.company);
+    setCompanyTab(route.companyTab ?? 'Overview');
+    setOpportunityId(route.opportunity);
+    setApplicationId(route.application);
+    if (workspace && route.listing) setActiveUrl(route.listing);
+    setStatus('');
+    setError('');
+    content.current?.scrollTo?.(0, 0);
+    if (workspace) window.history.replaceState(null, '', `?${routeQuery(route)}`);
+    if (route.composer) openComposer({}, true, route.draft);
+  };
+  const showCompany = (id: string, section: CompanyTab = 'Overview') => navigate({ page: 'Discover', company: id, companyTab: section });
   const trackedCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const record of applicationState.records) {
@@ -113,7 +166,6 @@ export default function App() {
 
   const refresh = async () => {
     setLoading(true);
-    setError('');
     try {
       setOpportunities(await getOpportunities());
     } catch (caught) {
@@ -149,9 +201,23 @@ export default function App() {
   };
 
   const refreshConnectionStatus = async (): Promise<void> => {
-    setConnectionState('checking');
+    const request = ++revision.current;
     try {
       const [activeTab] = await browser.tabs.query({ active: true, currentWindow: true }) as ActiveLinkedInTab[];
+      if (request !== revision.current) return;
+      const url = activeTab?.url ?? '';
+      const key = JSON.stringify([activeTab?.id, url]);
+      if (key !== activePage.current) {
+        activePage.current = key;
+        setActiveUrl(url);
+        setManualCapture(buildManualCaptureDraft(isSupportedCaptureUrl(url) ? url : ''));
+        setManualOpen(false);
+        setSelectedPreview(null);
+        setSavedCapture(undefined);
+        setImportedCompanies([]);
+        setError('');
+        setStatus('');
+      }
       if (!isLinkedInTab(activeTab)) {
         activeLinkedInTabId.current = null;
         setPickerActive(false);
@@ -160,7 +226,8 @@ export default function App() {
         return;
       }
       activeLinkedInTabId.current = activeTab.id;
-      setConnectionState(await pingLinkedInTab(activeTab.id) ? 'connected' : 'disconnected');
+      const connected = await pingLinkedInTab(activeTab.id);
+      if (request === revision.current) setConnectionState(connected ? 'connected' : 'disconnected');
     } catch {
       activeLinkedInTabId.current = null;
       setConnectionState('disconnected');
@@ -256,6 +323,7 @@ export default function App() {
 
   useEffect(() => {
     void refresh();
+    if (!workspace) void refreshConnectionStatus();
     void (async () => {
       try {
         const result = await browser.storage.local.get('internradar_auto_ai');
@@ -288,8 +356,8 @@ export default function App() {
       void refreshConnectionStatus();
     };
 
-    const onUpdated = (tabId: number) => {
-      if (activeLinkedInTabId.current === tabId) void refreshConnectionStatus();
+    const onUpdated: Parameters<typeof browser.tabs.onUpdated.addListener>[0] = (tabId, change, updated) => {
+      if (updated.active && (change.url !== undefined || tabId === activeLinkedInTabId.current)) void refreshConnectionStatus();
     };
 
     const onRemoved = (tabId: number) => {
@@ -302,9 +370,11 @@ export default function App() {
     };
 
     browser.storage.onChanged.addListener(onStorageChanged);
-    browser.tabs.onActivated.addListener(onActivated);
-    browser.tabs.onUpdated.addListener(onUpdated);
-    browser.tabs.onRemoved.addListener(onRemoved);
+    if (!workspace) {
+      browser.tabs.onActivated.addListener(onActivated);
+      browser.tabs.onUpdated.addListener(onUpdated);
+      browser.tabs.onRemoved.addListener(onRemoved);
+    }
 
     const removeSelectionListener = registerLinkedInSelectionListener(
       browser.runtime.onMessage as unknown as Parameters<typeof registerLinkedInSelectionListener>[0],
@@ -330,7 +400,111 @@ export default function App() {
       browser.tabs.onRemoved.removeListener(onRemoved);
       removeSelectionListener();
     };
-  }, [debugMode]);
+  }, [debugMode, workspace]);
+
+  useEffect(() => {
+    if (initialRoute.composer && !openedComposer.current) {
+      openedComposer.current = true;
+      openComposer({}, true, initialRoute.draft);
+    }
+  }, [initialRoute, openComposer]);
+
+  useEffect(() => {
+    if (workspace || !browser.storage.session) return;
+    let active = true;
+    const apply = async (handoff?: AssistantHandoff) => {
+      if (!handoff || seenHandoff.current === handoff.id) return;
+      const [current] = await browser.tabs.query({ active: true, currentWindow: true });
+      if (!active || current?.id !== handoff.tabId || current.windowId !== handoff.windowId || current.url !== handoff.url
+        || seenHandoff.current === handoff.id) return;
+      seenHandoff.current = handoff.id;
+      navigate(handoff.route);
+      if (handoff.pick) void startPicker();
+      const session = browser.storage.session;
+      const saved = (await session.get(ASSISTANT_HANDOFF))[ASSISTANT_HANDOFF] as AssistantHandoff | undefined;
+      if (saved?.id === handoff.id) await session.remove(ASSISTANT_HANDOFF);
+    };
+    const changed: Parameters<typeof browser.storage.onChanged.addListener>[0] = (changes, area) => {
+      if (area === 'session' && changes[ASSISTANT_HANDOFF]) void apply(changes[ASSISTANT_HANDOFF].newValue as AssistantHandoff).catch(() => undefined);
+    };
+    browser.storage.onChanged.addListener(changed);
+    void browser.storage.session.get(ASSISTANT_HANDOFF).then(value => apply(value[ASSISTANT_HANDOFF] as AssistantHandoff)).catch(() => undefined);
+    return () => { active = false; browser.storage.onChanged.removeListener(changed); };
+  }, [workspace]);
+
+  useEffect(() => {
+    const storage = browser.storage.session;
+    if (!storage) return;
+    let version = 0;
+    const apply = async (pending?: PendingSelection) => {
+      const current = version;
+      const previous = pending ? (await storage.get(selectionReviewKey(pending.id)))[selectionReviewKey(pending.id)] as SourceCaptureDraft | undefined : undefined;
+      if (version !== current) return;
+      setSelection(pending);
+      setSelectionConsent(false);
+      setSelectionDraft(previous ?? (pending?.policy === 'local' && pending.text ? extractSelection(pending).draft : undefined));
+      if (pending && !workspace) {
+        setTab('Radar');
+        setError('');
+      }
+    };
+    const changed: Parameters<typeof browser.storage.onChanged.addListener>[0] = (changes, area) => {
+      if (area !== 'session' || !changes[PENDING_SELECTION]) return;
+      version++;
+      void apply(changes[PENDING_SELECTION].newValue as PendingSelection | undefined).catch(() => undefined);
+    };
+    browser.storage.onChanged.addListener(changed);
+    void storage.get(PENDING_SELECTION).then(value => {
+      if (!version) apply(value[PENDING_SELECTION] as PendingSelection | undefined);
+    }).catch(() => undefined);
+    return () => { version++; browser.storage.onChanged.removeListener(changed); };
+  }, [workspace]);
+
+  useEffect(() => {
+    if (selection && selectionDraft && browser.storage.session?.set) {
+      void browser.storage.session.set({ [selectionReviewKey(selection.id)]: selectionDraft }).catch(() => undefined);
+    }
+  }, [selection, selectionDraft]);
+
+  const discardSelection = async (id: string) => {
+    const pending = (await browser.storage.session.get(PENDING_SELECTION))[PENDING_SELECTION] as PendingSelection | undefined;
+    if (pending?.id === id) await browser.storage.session.remove(PENDING_SELECTION);
+    await browser.storage.session.remove(selectionReviewKey(id));
+  };
+
+  const improveSelection = async (pending: PendingSelection) => {
+    if (!selectionConsent || selectionAI) return;
+    setSelectionAI(true);
+    setError('');
+    try {
+      const response = await fetch('http://127.0.0.1:8000/api/v1/intelligence/selection', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(30000),
+        body: JSON.stringify({ text: pending.text, provider: selectionProvider, consent: true }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Selection enrichment failed.');
+      const current = (await browser.storage.session.get(PENDING_SELECTION))[PENDING_SELECTION] as PendingSelection | undefined;
+      if (current?.id !== pending.id) return;
+      setSelectionDraft(draft => {
+        if (!draft) return draft;
+        const next = { ...draft };
+        for (const key of ['company', 'role', 'location', 'workMode', 'compensation', 'requirements', 'duration',
+          'technicalSkills', 'preferredSkills', 'applicationInstructions', 'productDescription', 'industry'] as const) {
+          const value = result[key];
+          if (next[key] || typeof value !== 'string' || !pending.text.includes(value)) continue;
+          if (key === 'role' && (draft.captureType !== 'Opportunity' || !isValidAdvertisedRoleTitle(value))) continue;
+          if (key === 'company' && selectionDetails?.candidates.length && selectionDetails.candidates.length > 1) continue;
+          next[key] = value;
+        }
+        return next;
+      });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Start the local backend and try again.');
+    } finally {
+      setSelectionAI(false);
+    }
+  };
 
   const filtered = useMemo(() => filterAndSortOpportunities(opportunities, {
     search,
@@ -341,7 +515,13 @@ export default function App() {
     industry: industryFilter,
     confidence: confidenceFilter,
     sort,
-  }), [opportunities, search, companyTypeFilter, filter, domainFilter, workModeFilter, industryFilter, confidenceFilter, sort]);
+  }).filter(item => (sourceFilter === 'All' || (item.source ?? (item.originalUrl?.includes('linkedin.com') ? 'LinkedIn' : 'Manual')) === sourceFilter)
+    && (employmentFilter === 'All' || (item.employmentType ?? (item.category === 'Internship opening' ? 'Internship' : 'Unknown')) === employmentFilter)
+    && (signalFilter === 'All' || (signalFilter === 'Startup leads'
+      ? item.captureType === 'Company profile' || item.category === 'Startup announcement'
+      : signalFilter === 'Historical internships' ? /historical internship|internship retrospective/i.test(item.signalCategory ?? '')
+      : item.category === 'Technical experience' || /engineering or technical/i.test(item.signalCategory ?? '')))),
+  [opportunities, search, companyTypeFilter, filter, domainFilter, workModeFilter, industryFilter, confidenceFilter, sort, sourceFilter, employmentFilter, signalFilter]);
 
   const captureCurrentPost = async () => {
     setStatus('');
@@ -441,6 +621,9 @@ export default function App() {
       let imported: ImportedLinkedInCompany[] = [];
       if ((saveAsStartupLead || saveAsCompanySignal) && selected.length) {
         imported = await importLinkedInCompanies(draftToSave, selected, category);
+        const company = imported.length === 1 ? imported[0] : undefined;
+        if (company && result?.opportunity) await updateOpportunityIf(result.opportunity.id, item => !item.startupId,
+          item => ({ ...item, startupId: company.companyId }));
         setImportedCompanies(imported);
       }
       const routes = [result?.saved ? 'Saved opportunity' : saveAsOpportunity && result?.duplicate ? 'already saved' : undefined,
@@ -454,28 +637,105 @@ export default function App() {
 
   const saveManual = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!draft.text.trim()) {
-      setError('Post text is required.');
+    if (selectionSaving) return;
+    const page = activePage.current;
+    if (!universalCapture.url.trim()) {
+      setError('A source URL is required.');
       return;
     }
-    const manualDraft = {
-      text: draft.text.trim(),
-      authorName: draft.authorName?.trim() || undefined,
-      companyName: draft.companyName?.trim() || undefined,
-      originalUrl: draft.originalUrl.trim() || undefined,
+    if (!isSupportedCaptureUrl(universalCapture.url)) {
+      setError('Enter a valid http or https source URL.');
+      return;
+    }
+    const reviewed = selectionDraft ? selection : undefined;
+    const selectedText = reviewed?.text || undefined;
+    const text = selectedText ?? ([universalCapture.role, universalCapture.requirements, universalCapture.technicalSkills,
+      universalCapture.applicationInstructions, universalCapture.notes, universalCapture.evidence]
+      .filter(Boolean).join('\n').trim() || `${universalCapture.company || 'Company'} source captured from ${universalCapture.source}.`);
+    const capture = {
+      ...universalCapture,
+      url: universalCapture.url.trim(),
+      employmentType: universalCapture.employmentType ?? classifyEmployment(`${universalCapture.role ?? ''} ${universalCapture.requirements ?? ''}`),
     };
-    const category = classifyLinkedInSignal(manualDraft.text);
-    const candidates = extractLinkedInCompanyCandidates(manualDraft);
-    const result = saveAsOpportunity ? await saveOpportunity(manualDraft) : undefined;
-    const imported = (saveAsStartupLead || saveAsCompanySignal) && candidates.length
-      ? await importLinkedInCompanies(manualDraft, candidates, category) : [];
-    if (imported.length) setImportedCompanies(imported);
-    const routes = [result?.saved ? 'Manual capture saved' : result?.duplicate ? 'This post is already saved' : undefined,
-      imported.length ? `${imported.length} company${imported.length === 1 ? '' : 's'} resolved in the library` : undefined].filter(Boolean);
-    setStatus(routes.length ? routes.join(' · ') : 'Choose at least one capture route.');
+    const opportunityTypes = capture.captureType === 'Opportunity' || capture.captureType === 'Hiring signal';
+    let result: Awaited<ReturnType<typeof saveOpportunity>> | undefined;
+    setError('');
+    if ((selectedText || !reviewed && radar?.kind === 'company') && !capture.company?.trim()) {
+      setError('Enter a company name to save this startup.');
+      return;
+    }
+    if (selectedText && opportunityTypes && !capture.role?.trim()) {
+      setError('Enter the role or choose a startup lead or company signal.');
+      return;
+    }
+    setSelectionSaving(true);
+    try {
+    if (reviewed ? opportunityTypes || !selectedText : radar?.kind !== 'company') {
+      result = await saveOpportunity({
+        text,
+        companyName: capture.company?.trim() || undefined,
+        sourceRole: capture.role?.trim() || undefined,
+        selectionText: selectedText,
+        sourceDuration: capture.duration,
+        sourcePreferredSkills: capture.preferredSkills,
+        sourceApplicationEmail: capture.applicationEmail,
+        originalUrl: capture.url,
+        sourcePageUrl: reviewed?.url ?? capture.url,
+        capture: reviewed && selectedText ? { characterCount: selectedText.length, completeness: 'unknown', capturedAt: reviewed.capturedAt } : undefined,
+        source: capture.source,
+        captureType: capture.captureType,
+        employmentType: capture.employmentType,
+        location: capture.location,
+        workMode: capture.workMode,
+        compensation: capture.compensation,
+        requirements: capture.requirements,
+        technicalSkills: capture.technicalSkills,
+        applicationInstructions: capture.applicationInstructions,
+        companyWebsite: capture.companyWebsite,
+        applicationSubmitted: capture.applicationSubmitted,
+        sourceNotes: capture.notes,
+        productDescription: capture.productDescription,
+        industry: capture.industry,
+        teamSize: capture.teamSize,
+        ycBatch: capture.ycBatch,
+        founders: capture.founders,
+      });
+    }
+    let imported: ImportedLinkedInCompany[] = [];
+    if (capture.company?.trim() && (capture.captureType === 'Company profile' || capture.captureType === 'Company signal' || capture.captureType === 'Networking lead' || opportunityTypes)) {
+      const company = await importCapturedCompany(capture);
+      if (company) imported = [{
+        companyId: company.companyId,
+        name: company.name,
+        created: company.created,
+        evidence: company.evidence,
+        category: opportunityTypes && capture.employmentType === 'Internship' ? 'Internship announcement' : opportunityTypes && capture.employmentType === 'Full-time' ? 'Full-time hiring announcement' : 'General company mention',
+        sourceUrl: company.sourceUrl,
+      }];
+    }
+    if (!reviewed && page !== activePage.current) return;
+    if (imported[0] && result?.opportunity) {
+      const startupId = imported[0].companyId;
+      await updateOpportunityIf(result.opportunity.id, item => !item.startupId, item => ({ ...item, startupId }));
+    }
+    setSavedCapture(opportunityTypes ? result?.opportunity : undefined);
+    setImportedCompanies(imported);
+    if (capture.company?.trim() && !imported.length) {
+      setError('Could not link the company. Start the local backend and retry. Any saved opportunity will be reused.');
+      if (reviewed) return;
+    }
+    setStatus([
+      result?.saved ? (opportunityTypes ? 'Opportunity saved' : 'Page bookmarked') : result?.duplicate ? 'This source is already saved' : undefined,
+      imported.length ? `${imported.length} company${imported.length === 1 ? '' : 's'} resolved in the library` : undefined,
+    ].filter(Boolean).join(' · '));
     setManualOpen(false);
-    setDraft(EMPTY_DRAFT);
+    if (reviewed) await discardSelection(reviewed.id);
     await refresh();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Capture could not be saved. Try again.');
+    } finally {
+      setSelectionSaving(false);
+    }
   };
 
   useEffect(() => {
@@ -498,17 +758,100 @@ export default function App() {
     setSaveAsCompanySignal(['Funding announcement', 'Product launch', 'Expansion announcement', 'Founder announcement', 'Engineering or technical discussion', 'Technical experience', 'Historical internship experience', 'Internship retrospective', 'General company mention', 'Accelerator participation', 'Company announcement'].includes(category));
   }, [selectedPreview]);
 
+  const captureForm = (
+          <form className="modal" onSubmit={saveManual}>
+            <h2 id="manual-capture-title">{selectionDraft ? 'Review selection' : manualOpen ? 'Manual source capture' : radar?.title}</h2>
+            {selectionDraft && selection && <p>{selection.source}{selectionDetails && ` · ${selectionDetails.category}`}</p>}
+            <label>Source URL<input type="url" required value={universalCapture.url} onChange={event => {
+              const url = event.target.value;
+              setUniversalCapture(previous => ({ ...previous, url }));
+            }} /></label>
+            {(selectionDraft || manualOpen || radar?.kind === 'manual') && <>{!selectionDraft && <label>Source<select value={universalCapture.source} onChange={event => setUniversalCapture(previous => ({ ...previous, source: event.target.value as SourceCaptureDraft['source'] }))}>
+              {(['Wellfound', 'Y Combinator', 'Company careers', 'Manual company import', 'Manual opportunity import'] as const).map(source => <option key={source}>{source}</option>)}
+            </select></label>}
+            <label>Capture type<select value={universalCapture.captureType} onChange={event => setUniversalCapture(previous => ({ ...previous, captureType: event.target.value as CaptureType }))}>
+              {(['Opportunity', 'Company profile', 'Company signal', 'Hiring signal', 'Networking lead'] as const).map(type => <option key={type} value={type}>{type === 'Company profile' ? 'Startup lead' : type}</option>)}
+            </select></label></>}
+            <label>Company name<input value={universalCapture.company ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, company: event.target.value }))} /></label>
+            {!!selectionDetails?.candidates.length && selectionDetails.candidates.length > 1 && <div className="tracker-actions">
+              <span>Choose the company for this record</span>
+              {selectionDetails.candidates.map(candidate => <button type="button" className="secondary-button" key={candidate.name}
+                onClick={() => setUniversalCapture(previous => ({ ...previous, company: candidate.name }))}>{candidate.name}</button>)}
+            </div>}
+            {(selectionDraft || radar?.kind !== 'company') && <><label>Role or area of interest<input value={universalCapture.role ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, role: event.target.value,
+              employmentType: classifyEmployment(event.target.value) }))} /></label>
+            <label>Employment type<select value={universalCapture.employmentType ?? 'Unknown'} onChange={event => setUniversalCapture(previous => ({ ...previous, employmentType: event.target.value as EmploymentType }))}>
+              {(['Internship', 'Full-time', 'Full-time / Internship', 'Part-time', 'Contract', 'Unknown'] as const).map(type => <option key={type}>{type}</option>)}
+            </select></label>
+            <label>Work mode<input value={universalCapture.workMode ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, workMode: event.target.value }))} /></label>
+            <label>Compensation<input value={universalCapture.compensation ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, compensation: event.target.value }))} /></label>
+            <label>Requirements / skills<textarea rows={3} value={universalCapture.requirements ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, requirements: event.target.value }))} /></label>
+            <label>Technical skills<input value={universalCapture.technicalSkills ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, technicalSkills: event.target.value }))} placeholder="Comma-separated, as published" /></label>
+            <label>Application instructions<textarea rows={2} value={universalCapture.applicationInstructions ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, applicationInstructions: event.target.value }))} /></label>
+            </>}
+            <label>Location<input value={universalCapture.location ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, location: event.target.value }))} /></label>
+            <label>Company website<input type="url" value={universalCapture.companyWebsite ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, companyWebsite: event.target.value }))} /></label>
+            {(selectionDraft || universalCapture.source === 'Y Combinator' && universalCapture.captureType === 'Company profile') && <details><summary>Additional listing and company details</summary>
+              {selectionDraft && <><label>Preferred skills<input value={universalCapture.preferredSkills ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, preferredSkills: event.target.value }))} /></label>
+              <label>Duration<input value={universalCapture.duration ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, duration: event.target.value }))} /></label>
+              <label>Application email<input type="email" value={universalCapture.applicationEmail ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, applicationEmail: event.target.value }))} /></label></>}
+              <label>Product description<textarea rows={2} value={universalCapture.productDescription ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, productDescription: event.target.value }))} /></label>
+              <label>Industry<input value={universalCapture.industry ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, industry: event.target.value }))} /></label>
+              <label>Team size<input type="number" min={1} max={1000000} value={universalCapture.teamSize ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, teamSize: event.target.value ? Number(event.target.value) : undefined }))} /></label>
+              <label>YC batch<input value={universalCapture.ycBatch ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, ycBatch: event.target.value }))} placeholder="For example, W25 — not a funding stage" /></label>
+              <label>Founders<input value={universalCapture.founders ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, founders: event.target.value }))} /></label>
+            </details>}
+            <label>Personal notes<textarea rows={3} value={universalCapture.notes ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, notes: event.target.value }))} /></label>
+            <label>Permitted source evidence<textarea rows={3} value={universalCapture.evidence ?? ''} onChange={event => setUniversalCapture(previous => ({ ...previous, evidence: event.target.value }))} /></label>
+            {radar?.kind !== 'company' && <label><input type="checkbox" checked={!!universalCapture.applicationSubmitted} onChange={event => setUniversalCapture(previous => ({ ...previous, applicationSubmitted: event.target.checked }))} /> I confirmed that I submitted an application</label>}
+            {selectionDraft && selection?.text && <details><summary>Original selected text</summary><pre style={{ whiteSpace: 'pre-wrap' }}>{selection.text}</pre></details>}
+            {selectionDraft && selection?.text && (!selectionDraft.company || !selectionDraft.role || !selectionDraft.requirements) && <details>
+              <summary>Improve extraction with AI</summary>
+              <pre style={{ whiteSpace: 'pre-wrap' }}>{selection.text}</pre>
+              <label>Provider<select value={selectionProvider} onChange={event => {
+                setSelectionProvider(event.target.value as 'gemini' | 'groq');
+                setSelectionConsent(false);
+              }}><option value="gemini">Gemini</option><option value="groq">Groq</option></select></label>
+              <label><input type="checkbox" checked={selectionConsent} onChange={event => setSelectionConsent(event.target.checked)} /> Share this exact selection with the chosen provider</label>
+              <button type="button" className="secondary-button" disabled={!selectionConsent || selectionAI}
+                onClick={() => void improveSelection(selection)}>Improve extraction with AI</button>
+            </details>}
+            {selectionDraft && error && <p role="alert">{error}</p>}
+            <div className={selectionDraft ? 'modal-actions selection-actions' : 'modal-actions'}>
+              {selectionDraft && selection && <button type="button" className="secondary-button" disabled={selectionSaving}
+                onClick={() => void discardSelection(selection.id)}>Discard</button>}
+              {manualOpen && !selectionDraft && <button type="button" className="secondary-button" onClick={() => setManualOpen(false)}>Cancel</button>}
+              <button className="primary-button" type="submit" disabled={selectionSaving}>{selectionDraft ? 'Save capture' : manualOpen ? 'Bookmark page' : radar?.title}</button>
+            </div>
+          </form>
+  );
+
   return (
-    <div className="app-shell">
+    <div className={workspace ? 'app-shell workspace-shell' : 'app-shell assistant-shell'}>
+      {workspace && <WorkspaceNav current={tab} onNavigate={page => navigate({ page })} />}
       <header className="topbar">
         <div>
           <div className="wordmark">internradar</div>
           <h1>{tab}</h1>
         </div>
-        <button className="icon-button" onClick={() => void refresh()} title="Refresh" aria-label="Refresh"><RefreshCw size={16} /></button>
+        <div className="topbar-actions">
+          <IconButton label="Refresh captures" onClick={() => void refresh()}><RefreshCw size={16} /></IconButton>
+          {!workspace && <IconButton label="Open full workspace" onClick={() => void openWorkspace({
+            page: tab === 'Radar' && !wellfoundListingKey(activeUrl ?? '') ? 'Today' : tab, company: tab === 'Discover' ? openCompanyId : undefined,
+            companyTab, opportunity: tab === 'Saved' ? opportunityId : undefined, application: tab === 'Tracker' ? applicationId : undefined,
+            listing: tab === 'Radar' ? activeUrl : undefined,
+          }).catch(() => setError('Could not open the workspace.'))}><ArrowUpRight size={17} /></IconButton>}
+        </div>
       </header>
 
-      <main className="content">
+      <main className="content" ref={content}>
+        {tab === 'Today' && <Today opportunities={opportunities} records={applicationState.records} onNavigate={navigate} pendingCapture={!!selection} />}
+        {tab === 'Contacts' && <ContactsLibrary onCompany={showCompany} />}
+        {(tab === 'Settings' || tab === 'My profile') && <WorkspaceSettings profileOnly={tab === 'My profile'} records={applicationState.records}
+          backendStatus={backendStatus} automaticAI={automaticAI} onAutomaticAI={enabled => {
+            setAutomaticAI(enabled);
+            void browser.storage.local.set({ internradar_auto_ai: enabled });
+          }} />}
         {status && <div className="notice success" role="status"><CheckCircle2 size={16} />{status}</div>}
         {!!importedCompanies.length && tab === 'Radar' && <section className="selected-preview">
           <strong>Captured startup company{importedCompanies.length === 1 ? '' : 's'}</strong>
@@ -516,8 +859,13 @@ export default function App() {
             <p>{company.name} · {company.created ? 'Added to company library' : 'Matched existing company'} · {company.category}</p>
             <p>{company.evidence}</p>
             <div className="tracker-actions">
-              <button className="primary-button" onClick={() => { setOpenCompanyId(company.companyId); setTab('Discover'); }}>Open company</button>
-              <button className="secondary-button" onClick={() => openComposer({
+              <button className="primary-button" onClick={() => showCompany(company.companyId)}>Open company</button>
+              <button className="secondary-button" onClick={() => showCompany(company.companyId, 'Research')}>Research company</button>
+              <button className="secondary-button" onClick={() => showCompany(company.companyId, 'Contacts')}>Find people and emails</button>
+              {!savedCapture && <button className="secondary-button" onClick={() => setStartupOutreach(startupDraft({
+                id: company.companyId, name: company.name, source_url: company.sourceUrl,
+              }))}>Track application</button>}
+              {!savedCapture && <button className="secondary-button" onClick={() => openComposer({
                 company: company.name, companyId: company.companyId, startupId: company.companyId,
                 advertised: company.category === 'Internship announcement',
                 purpose: company.category === 'Internship announcement' ? 'Advertised internship' : 'Speculative outreach',
@@ -527,14 +875,30 @@ export default function App() {
                 linkedinPublishedAt: selectedPreview?.publishedAt,
                 linkedinSignalCategory: company.category,
                 linkedinEvidence: [company.evidence],
-              })}>Compose email</button>
+              })}>Prepare supplementary outreach</button>}
             </div>
           </article>)}
         </section>}
         {error && <div className="notice error" role="alert"><AlertCircle size={16} />{error}</div>}
 
-        {tab === 'Radar' && (
-          <section className="radar">
+        {(!workspace || tab === 'Radar') && (
+          <section className="radar" hidden={tab !== 'Radar'}>
+            {activeUrl && <p className="eyebrow">Current website · {popupSource(activeUrl).label}</p>}
+            {radar?.kind === 'guide' && <div className="capture-card"><div><h2>{radar.title}</h2><p>{radar.hint}</p></div></div>}
+            {activeUrl && wellfoundListingKey(activeUrl)
+              ? <WellfoundAssistant key={wellfoundListingKey(activeUrl)} url={activeUrl} records={applicationState.records}
+                onOpen={showCompany}
+                onTrack={setStartupOutreach} onExisting={application => navigate({ page: 'Tracker', application })} />
+              : radar && radar.kind !== 'guide' && radar.kind !== 'linkedin' && captureForm}
+            {savedCapture && <div className="tracker-actions">
+              <button className="secondary-button" onClick={() => setTracking(savedCapture)}>Track application</button>
+              <button className="secondary-button" onClick={() => openComposer({ company: savedCapture.companyName,
+                role: savedCapture.structured.roleTitles[0]?.title, opportunityId: savedCapture.id,
+                companyId: importedCompanies[0]?.companyId, startupId: importedCompanies[0]?.companyId,
+                purpose: savedCapture.applicationSubmitted ? 'Follow-up introduction after applying' : 'Speculative outreach',
+              })}>Prepare supplementary outreach</button>
+            </div>}
+            {radar?.kind === 'linkedin' && <>
             <div className="capture-card">
               <div className="capture-icon"><RadarIcon size={22} /></div>
               <div>
@@ -587,8 +951,18 @@ export default function App() {
             ) : (
               <div className="selection-instruction">Click a LinkedIn post to select it, or use the post's "Save to InternRadar" button.</div>
             )}
-            <button className="primary-button" onClick={() => void captureCurrentPost()} disabled={!selectedPreview || (!saveAsOpportunity && !saveAsStartupLead && !saveAsCompanySignal)}><Plus size={17} />Save selected routes</button>
-            <button className="secondary-button" onClick={() => { setDraft(EMPTY_DRAFT); setManualOpen(true); }}>Manual capture</button>
+            <button className="primary-button" onClick={() => void captureCurrentPost()} disabled={!selectedPreview || (!saveAsOpportunity && !saveAsStartupLead && !saveAsCompanySignal)}><Plus size={17} />Capture post</button>
+            <button className="secondary-button" onClick={() => {
+              setDraft(EMPTY_DRAFT);
+              void (async () => {
+                try {
+                  const [active] = await browser.tabs.query({ active: true, currentWindow: true });
+                  const url = active?.url && isSupportedCaptureUrl(active.url) ? active.url : '';
+                  setUniversalCapture(url ? buildManualCaptureDraft(url) : buildManualCaptureDraft(''));
+                } catch { setUniversalCapture(buildManualCaptureDraft('')); }
+                setManualOpen(true);
+              })();
+            }}>Manual capture / bookmark</button>
             <button className="primary-button" onClick={() => void startPicker()}><RadarIcon size={17} />Pick a post</button>
             {pickerActive && (
               <div className="selection-instruction">
@@ -613,15 +987,18 @@ export default function App() {
               await browser.storage.local.set({ internradar_auto_ai: enabled });
             }} />Automatic AI enrichment (sends captured text externally)</label>
 
-            <div className="section-heading"><h3>Recently captured</h3><span>{opportunities.length}</span></div>
+            </>}
+            <div className="section-heading"><h3>Recently captured</h3><button className="text-button" onClick={() => navigate({ page: 'Saved' })}>View all</button></div>
             {loading ? <div className="loading">Loading opportunities…</div> : opportunities.length === 0 ? (
-              <div className="empty-state"><RadarIcon size={26} /><h3>No captures yet</h3><p>Use the capture action on a LinkedIn post or manual capture.</p></div>
-            ) : <OpportunityList items={opportunities.slice(0, 5)} compact />}
+              <div className="empty-state"><RadarIcon size={26} /><h3>No captures yet</h3><p>Use the capture action to save a source.</p></div>
+            ) : <CaptureRows items={opportunities} recent onOpen={id => navigate({ page: 'Saved', opportunity: id })} />}
           </section>
         )}
 
         {tab === 'Saved' && (
           <section>
+            {opportunityId && <button className="text-button" onClick={() => navigate({ page: 'Saved' })}>← All saved opportunities</button>}
+            {!opportunityId && <>
             <div className="structured-controls">
               <label className="search-box"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search company, role, skills..." /></label>
               <div className="filter-grid">
@@ -629,6 +1006,17 @@ export default function App() {
                   <option value="All">All categories</option>
                   {OPPORTUNITY_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
                 </select>
+                <select aria-label="Source platform" value={sourceFilter} onChange={event => setSourceFilter(event.target.value)}>
+                  {['All', 'LinkedIn', 'Wellfound', 'Y Combinator', 'Company careers', 'Manual'].map(value => <option key={value} value={value}>{value === 'All' ? 'All sources' : value}</option>)}
+                </select>
+                <select aria-label="Employment type" value={employmentFilter} onChange={event => setEmploymentFilter(event.target.value)}>
+                  {['All', 'Internship', 'Full-time', 'Full-time / Internship', 'Part-time', 'Contract'].map(value => <option key={value} value={value}>{value === 'All' ? 'All employment types' : value}</option>)}
+                </select>
+                <select aria-label="Signal view" value={signalFilter} onChange={event => setSignalFilter(event.target.value)}>
+                  {['All', 'Startup leads', 'Historical internships', 'Technical signals'].map(value => <option key={value} value={value}>{value === 'All' ? 'All signals' : value}</option>)}
+                </select>
+              </div>
+              <details><summary>Advanced filters</summary><div className="filter-grid">
                 <select value={companyTypeFilter} onChange={(event) => setCompanyTypeFilter(event.target.value)}>
                   <option value="All">All company types</option>
                   {['Startup','Big Tech','MNC','SME','Government or public sector','Other','Unknown'].map((value) => <option key={value}>{value}</option>)}
@@ -656,14 +1044,19 @@ export default function App() {
                   <option value="company">Company name</option>
                   <option value="deadline">Application deadline</option>
                 </select>
-              </div>
+              </div></details>
               <div className="section-heading"><h3>Results</h3><span>{filtered.length}</span></div>
             </div>
-            {loading ? <div className="loading">Loading opportunities…</div> : filtered.length === 0 ? (
+            </>}
+            {loading ? <div className="loading">Loading opportunities…</div> : !opportunityId && filtered.length === 0 ? (
               <div className="empty-state"><Bookmark size={26} /><h3>No saved opportunities</h3><p>{search || filter !== 'All' ? 'Try clearing the search or filter.' : 'Captured opportunities will appear here.'}</p></div>
-            ) : (
+            ) : !opportunityId ? <CaptureRows items={filtered} onOpen={id => navigate({ page: 'Saved', opportunity: id })} /> : (
+              <>
+              {opportunities.filter(item => item.id === opportunityId).map(item => item.startupId &&
+                <button key={item.id} className="text-button" onClick={() => showCompany(item.startupId!)}>Open company</button>)}
+              {!opportunities.some(item => item.id === opportunityId) && <p className="empty-state">This saved opportunity is unavailable.</p>}
               <OpportunityList
-                items={filtered}
+                items={opportunities.filter(item => item.id === opportunityId)}
                 onTrack={setTracking}
                 trackedCounts={trackedCounts}
                 onEdit={setEditing}
@@ -676,7 +1069,7 @@ export default function App() {
                     setStatus('Post recaptured. You can run AI analysis on the updated text.');
                   } catch { setError('Open the original LinkedIn post, expand its text, then try Recapture again.'); }
                 }}
-                onDelete={async (id) => { await deleteOpportunity(id); await refresh(); setStatus('Opportunity deleted.'); }}
+                onDelete={async (id) => { if (!window.confirm('Delete this saved opportunity?')) return; await deleteOpportunity(id); await refresh(); navigate({ page: 'Saved' }); setStatus('Opportunity deleted.'); }}
                 onReprocess={async (id) => { await reprocessStoredOpportunity(id); await refresh(); setStatus('Opportunity reprocessed.'); }}
                 onAIAnalyze={async (id, force) => {
                   setStatus(force ? 'Forced AI reanalysis queued.' : 'AI analysis queued.');
@@ -685,13 +1078,20 @@ export default function App() {
                   await refresh();
                 }}
               />
+              </>
             )}
           </section>
         )}
 
         {tab === 'Tracker' && <Tracker records={applicationState.records} opportunities={opportunities}
-          loading={applicationState.loading} storageError={applicationState.error} />}
-        {tab === 'Discover' && <Discover records={applicationState.records} onTrack={setStartupOutreach} openCompanyId={openCompanyId}
+          loading={applicationState.loading} storageError={applicationState.error} applicationId={applicationId}
+          onSelect={id => navigate({ page: 'Tracker', application: id })} />}
+        {(tab === 'Discover' || tab === 'Watchlist') && <Discover key={tab} records={applicationState.records} onTrack={setStartupOutreach} openCompanyId={openCompanyId}
+          watchlistOnly={tab === 'Watchlist'} companyTab={companyTab} onCompanyNavigate={(id, section) => {
+            setOpenCompanyId(id);
+            setCompanyTab(section);
+            if (workspace) window.history.replaceState(null, '', `?${routeQuery({ page: tab, company: id, companyTab: section })}`);
+          }}
           linkedinContext={(() => {
             const imported = importedCompanies.find(company => company.companyId === openCompanyId);
             return imported ? {
@@ -704,43 +1104,34 @@ export default function App() {
             } : undefined;
           })()} />}
         {(tab === 'Inbox') && <GmailInbox records={applicationState.records} />}
-        {(tab === 'Insights') && (
-          <div className="empty-state">
-            <p>No insights available yet.</p>
-          </div>
-        )}
       </main>
 
-      <nav className="nav-tabs" aria-label="Main navigation">
+      {!workspace && <nav className="nav-tabs" aria-label="Main navigation">
         {tabs.map(({ name, icon: Icon }) => (
-          <button key={name} className={tab === name ? 'active' : ''} aria-current={tab === name ? 'page' : undefined} onClick={() => { setTab(name); setStatus(''); setError(''); }}>
+          <button key={name} className={tab === name ? 'active' : ''} aria-current={tab === name ? 'page' : undefined} onClick={() => navigate({ page: name })}>
             <Icon size={16} aria-hidden="true" /><span>{name}</span>
           </button>
         ))}
-      </nav>
+      </nav>}
 
       {tracking && <ApplicationEditor records={applicationState.records} opportunity={tracking}
-        onClose={() => setTracking(null)} onCreated={() => { setTab('Tracker'); setError(''); setStatus('Application tracking started.'); }} />}
+        onClose={() => setTracking(null)} onCreated={() => { navigate({ page: 'Tracker' }); setStatus('Application tracking started.'); }} />}
       {startupOutreach && <ApplicationEditor records={applicationState.records} initialDraft={startupOutreach}
-        onClose={() => setStartupOutreach(undefined)} onCreated={() => { setTab('Tracker'); setError(''); setStatus('Startup outreach shortlisted.'); }} />}
+        onClose={() => setStartupOutreach(undefined)} onCreated={() => { navigate({ page: 'Tracker' }); setStatus('Application saved in Tracker.'); }} />}
 
-      {manualOpen && (
-        <PanelDialog titleId="manual-capture-title" onDismiss={() => setManualOpen(false)}>
-          <form className="modal" onSubmit={saveManual}>
-            <h2 id="manual-capture-title">Manual capture</h2>
-            <label>Post text<textarea required rows={5} value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })} /></label>
-            <label>Author name (optional)<input value={draft.authorName ?? ''} onChange={(event) => setDraft({ ...draft, authorName: event.target.value })} /></label>
-            <label>Company name (optional)<input value={draft.companyName ?? ''} onChange={(event) => setDraft({ ...draft, companyName: event.target.value })} /></label>
-            <label>Post permalink (optional)<input type="url" value={draft.originalUrl} onChange={(event) => setDraft({ ...draft, originalUrl: event.target.value })} /></label>
-            <div className="capture-routing">
-              <label><input type="checkbox" checked={saveAsOpportunity} onChange={event => setSaveAsOpportunity(event.target.checked)} /> Save as opportunity</label>
-              <label><input type="checkbox" checked={saveAsStartupLead} onChange={event => setSaveAsStartupLead(event.target.checked)} /> Save as startup lead</label>
-              <label><input type="checkbox" checked={saveAsCompanySignal} onChange={event => setSaveAsCompanySignal(event.target.checked)} /> Save as company signal</label>
-            </div>
-            <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setManualOpen(false)}>Cancel</button><button className="primary-button" type="submit">Save capture</button></div>
-          </form>
-        </PanelDialog>
-      )}
+      {selection && (!workspace || tab === 'Radar') ? <PanelDialog titleId="manual-capture-title" onDismiss={() => { if (!selectionSaving) void discardSelection(selection.id); }}>
+        {selectionDraft ? captureForm : <div className="modal">
+          <h2 id="manual-capture-title">Capture selected text</h2>
+          <p>{selection.policy === 'restricted' ? 'This platform restricts collection. You can bookmark the URL and enter permitted facts.'
+            : selection.policy === 'unsupported' ? 'Open an HTTP or HTTPS page to capture text.'
+            : !selection.text ? 'Select text on the page and try again.'
+            : 'Confirm that you have permission to capture and store this selection.'}</p>
+          {selection.policy === 'confirm' && selection.text && <button className="primary-button" onClick={() => setSelectionDraft(extractSelection(selection).draft)}>I have permission · Review selection</button>}
+          {selection.policy === 'restricted' && <button className="secondary-button"
+            onClick={() => setSelectionDraft({ ...buildManualCaptureDraft(selection.url), captureType: 'Company profile' })}>Bookmark page</button>}
+          <button className="secondary-button" onClick={() => void discardSelection(selection.id)}>Discard</button>
+        </div>}
+      </PanelDialog> : manualOpen && <PanelDialog titleId="manual-capture-title" onDismiss={() => setManualOpen(false)}>{captureForm}</PanelDialog>}
 
       {editing && (
         <PanelDialog titleId="edit-opportunity-title" onDismiss={() => setEditing(null)}>

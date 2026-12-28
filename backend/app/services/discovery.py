@@ -232,6 +232,11 @@ class DiscoveryStore:
                 CREATE TABLE IF NOT EXISTS search_provider_state (
                     provider TEXT PRIMARY KEY, next_request TEXT NOT NULL, reason TEXT);
                 CREATE TABLE IF NOT EXISTS gmail_state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS opportunity_investigations (
+                    id TEXT PRIMARY KEY, listing TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL,
+                    cancelled INTEGER NOT NULL DEFAULT 0);
+                CREATE UNIQUE INDEX IF NOT EXISTS active_opportunity_investigation
+                    ON opportunity_investigations(listing) WHERE status='running';
                 CREATE TABLE IF NOT EXISTS gmail_sessions (id TEXT PRIMARY KEY, opened TEXT NOT NULL, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS gmail_messages (
                     account TEXT NOT NULL, id TEXT NOT NULL, thread_id TEXT NOT NULL, dated TEXT NOT NULL, data TEXT NOT NULL,
@@ -545,6 +550,60 @@ class DiscoveryStore:
                        for value in [json.loads(row[0]).get("industry")] if value]
             recent = [row[0] for row in db.execute("SELECT excerpt FROM signals ORDER BY discovered DESC LIMIT 30")]
         return domains, recent
+
+    def add_manual_source(self, company_id, candidate):
+        retrieved = candidate.retrieved or now().isoformat()
+        fields = {"website", "location", "stage", "size", "company_status", "industry", "founded", "founder", "remote"}
+        domain = (urlsplit(candidate.website).hostname or "").removeprefix("www.") if candidate.website else None
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM companies WHERE id=?", (company_id,)).fetchone()
+            if not row:
+                raise ValueError("Company not found")
+            data = json.loads(row["data"])
+            for field in fields:
+                value = getattr(candidate, field, None)
+                if value is not None and not data.get(field):
+                    data[field] = value
+            if row["name"].casefold() != candidate.name.casefold():
+                data["aliases"] = sorted(set(data.get("aliases", [])) | {candidate.name})
+            usable_domain = domain if domain and not db.execute(
+                "SELECT 1 FROM companies WHERE domain=? AND id<>?", (domain, company_id)).fetchone() else None
+            db.execute("UPDATE companies SET domain=?, data=?, verified=? WHERE id=?",
+                       (row["domain"] or usable_domain, json.dumps(data), max(retrieved, row["verified"]), company_id))
+            for field in ("name", *sorted(fields)):
+                if field == "name" or getattr(candidate, field, None) is not None:
+                    key = digest(company_id, field, candidate.url, candidate.excerpt)
+                    db.execute("INSERT OR IGNORE INTO evidence VALUES (?,?,?,?,?,?,?)",
+                               (key, company_id, field, candidate.url, candidate.excerpt, retrieved, candidate.published))
+            db.execute("INSERT OR IGNORE INTO identities VALUES (?,?,?)", ("manual", candidate.key, company_id))
+            count = 0
+            for kind, excerpt, strength, opening in signals(candidate):
+                key = digest(company_id, kind, candidate.url, excerpt, candidate.published)
+                result = db.execute("INSERT OR IGNORE INTO signals VALUES (?,?,?,?,?,?,?,?,?)",
+                                   (key, company_id, kind, candidate.url, excerpt, retrieved, candidate.published,
+                                    strength, opening))
+                count += result.rowcount
+        return count
+
+    def move_company_website(self, company_id, previous, replacement, source_url, quote):
+        """Record an explicit domain move without merging or renaming the organization."""
+        old_host = (urlsplit(previous).hostname or "").removeprefix("www.")
+        new_host = (urlsplit(replacement).hostname or "").removeprefix("www.")
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT domain,data FROM companies WHERE id=?", (company_id,)).fetchone()
+            conflict = db.execute("SELECT 1 FROM companies WHERE domain=? AND id<>?", (new_host, company_id)).fetchone()
+            if not row or row["domain"] != old_host or conflict:
+                return False
+            data = json.loads(row["data"])
+            data["previous_websites"] = list(dict.fromkeys([*data.get("previous_websites", []), previous]))
+            data["website"] = replacement
+            db.execute("UPDATE companies SET domain=?,data=? WHERE id=?", (new_host, json.dumps(data), company_id))
+            field = "Official website migration"
+            db.execute("INSERT OR IGNORE INTO evidence VALUES (?,?,?,?,?,?,NULL)",
+                       (digest(company_id, field, source_url, quote), company_id, field, source_url, quote, now().isoformat()))
+            return True
 
 
 def digest(*values):

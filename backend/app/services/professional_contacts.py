@@ -13,7 +13,7 @@ from app.services.company_evidence import hostname
 from app.services.discovery import digest, now
 from app.services.discovery_sources import public_link
 
-EXTRACTION_VERSION = "contacts-v1"
+EXTRACTION_VERSION = "contacts-v2"
 EMAIL = re.compile(r"[a-z0-9.!#$%&'+/=?^_`{|}~-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.I)
 GENERIC = re.compile(r"^(?:careers?|jobs?|hiring|recruit(?:ment|ing)?|talent|hr|people|join(?:us|ourteam)?|internships?|apply|workwithus|info|hello|contact|team|office|admin|sales|support|press|media|business)(?:[._+-].*)?$", re.I)
 ROLES = r"(?:technical co[- ]?founder|co[- ]?founder|founder|chief technology officer|VP of engineering|vice president of engineering|chief executive officer|CTO|CEO|engineering lead|head of engineering|engineering manager|founding engineer|technical hiring manager|hiring manager|technical recruiter|recruitment (?:specialist|manager)|recruiter|talent acquisition(?: specialist| lead| manager)?|HR (?:manager|executive)|human resources (?:manager|executive)|people operations(?: manager)?|university recruiter|campus recruitment manager)"
@@ -28,6 +28,23 @@ NAMED_FOUNDERS = re.compile(r"\b(?:its|the company.s|the) (?:site|website|compan
                            r"(?:\s*(?:,|and|&)\s*" + PERSON_NAME + r")*)\s+as (?:its|the company.s) founders?\b", re.I)
 OBFUSCATED_EMAIL = re.compile(r"\b([a-z0-9.!#$%&'+/=?^_`{|}~-]+)\s*(?:\[at\]|\(at\)|\bat\b)\s*([a-z0-9-]+(?:\.[a-z0-9-]+)*?)\s*(?:\[dot\]|\(dot\)|\bdot\b)\s*([a-z]{2,63})\b", re.I)
 NO_REPLY = re.compile(r"^(?:no[-_.]?reply|donotreply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|noreply)")
+
+
+def email_channel_kind(email, label=""):
+    local = re.split(r"[._+-]", email.partition("@")[0], maxsplit=1)[0].casefold()
+    label = label.casefold()
+    if local in {"legal", "privacy", "grievance", "dpo", "compliance", "abuse", "complaints"} or re.search(
+            r"\b(?:legal|privacy|grievance|data protection|compliance|complaints?)\b", label):
+        return "Legal or grievance email"
+    if local in {"news", "newsroom", "editor", "editorial", "press", "media"} or re.search(
+            r"\b(?:newsroom|editorial|editor|press inquiries|news tips)\b", label):
+        return "Editorial email"
+    if re.fullmatch(r"careers?|jobs?|hiring|recruit(?:ment|ing)?|talent|internships?|hr|apply", local) or re.search(
+            r"\b(?:recruitment|recruiting|careers|talent acquisition|jobs)\s+(?:email|inbox|contact|enquiries|inquiries)\b", label):
+        return "Recruitment email"
+    if GENERIC.fullmatch(email.partition("@")[0]) or re.search(r"\b(?:corporate|business|general)\s+(?:contact|enquiries|inquiries|email)\b", label):
+        return "Company email"
+    return None
 
 
 def normalize_published_emails(text):
@@ -236,9 +253,9 @@ def extract_search_contacts(company, bundle):
             if NO_REPLY.search(local):
                 continue
             company_associated = any(re.search(re.escape(name), quote, re.I) for name in names if name)
-            if company_associated and ((company_host and domain.casefold() == company_host) or
-                                      (GENERIC.fullmatch(local) and re.search(r"(?:career|recruit|hiring|talent|intern|people|hr)", quote, re.I))):
-                kind = "Recruitment email" if re.search(r"careers?|recruit|hiring|jobs?|talent|intern|hr|people", local + " " + quote, re.I) else "Company email"
+            kind = email_channel_kind(email)
+            if kind and company_associated and ((company_host and domain.casefold() == company_host) or
+                                                (kind == "Recruitment email" and company_host and hostname(hit.url) == company_host)):
                 channels.append({"value": email, "url": hit.url, "quote": quote[:600], "kind": kind})
         if company_host and hostname(hit.url) == company_host:
             lines = {"evidence": [{"url": hit.url, "excerpt": quote}]}
@@ -264,11 +281,9 @@ def extract_existing_channels(company, reports):
             local, _, domain = email.rpartition("@")
             if NO_REPLY.search(local):
                 continue
-            if domain.casefold() == host and GENERIC.fullmatch(local):
-                kind = "Recruitment email" if re.search(r"careers?|recruit|hiring|jobs?|talent|intern|hr|people", local + " " + quote, re.I) else "Company email"
-                result.append({"value": email, "url": source, "quote": quote[:600], "kind": kind})
-            elif GENERIC.fullmatch(local) and re.search(r"(?:career|recruit|hiring|talent|intern|people|hr)", quote, re.I):
-                kind = "Recruitment email"
+            kind = email_channel_kind(email)
+            if kind and (domain.casefold() == host or kind != "Company email" or re.search(
+                    r"\b(?:contact|business|corporate|enquiries|inquiries)\b", quote, re.I)):
                 result.append({"value": email, "url": source, "quote": quote[:600], "kind": kind})
     return result
 
@@ -328,7 +343,7 @@ def extract_official(company, pages):
     contacts, channels = [], []
     host = (urlsplit(company.get("website") or "").hostname or "").removeprefix("www.")
 
-    def business_email(value):
+    def business_email(value, label=""):
         if not isinstance(value, str):
             return None
         value = unquote(value.removeprefix("mailto:").split("?")[0]).strip().casefold()
@@ -338,7 +353,8 @@ def extract_official(company, pages):
         local = value.split("@", 1)[0]
         if host and (domain == host or domain.endswith("." + host)):
             return value
-        if re.match(r"(?:careers?|jobs?|hiring|recruit(?:ment|ing)?|talent|hr|people|intern(?:ship)?|university|campus)", local, re.I):
+        kind = email_channel_kind(value, label)
+        if kind and (kind != "Company email" or bool(label.strip())):
             return value
         return None
 
@@ -375,20 +391,24 @@ def extract_official(company, pages):
                         profiles = [url for item in (references if isinstance(references, list) else [references])
                                     if isinstance(item, str) and (url := profile_url(item))]
                         email = business_email(entry.get("email"))
-                        individual = [email] if email and not GENERIC.fullmatch(email.split("@")[0]) else []
+                        kind = email_channel_kind(email) if email else None
+                        individual = [email] if email and not kind else []
                         if email and not individual:
-                            channel(email, source, f"Published organization channel: {email}", "Company email")
+                            channel(email, source, f"Published organization channel: {email}", kind)
                         quote = f"{org['name']} lists {name} as {title} in its structured website metadata."
                         if profiles or individual:
                             quote += " Listed channels: " + ", ".join(profiles + individual)
                         people.append(person(name, title, quote, source, profiles=profiles, emails=individual))
         # Explicit name/title lines on organization pages. Ignore adjacent testimonial content.
         path = urlsplit(source).path
-        if re.match(r"^/(?:about(?:-us)?|team|leadership)(?:/|$)", path, re.I):
+        if re.match(r"^/(?:about(?:-us)?|team|leadership|publisher-information|ownership-information|masthead)(?:/|$)", path, re.I):
             lines = [" ".join(line.split()).rstrip(".") for line in "".join(parser.text).splitlines() if line.strip()]
             testimonial = False
             team_section = bool(re.match(r"^/(?:team|leadership)(?:/|$)", path, re.I))
             for index, line in enumerate(lines):
+                founder = re.fullmatch(r"(?:Founder|Co-founder)\s*:\s*(.{3,80})", line, re.I)
+                if founder and valid_name(founder[1]) and not testimonial:
+                    people.append(person(founder[1], line.partition(":")[0], line, source))
                 if re.search(r"\b(?:testimonials?|customer stories|what (?:our )?customers say|client reviews)\b", line, re.I):
                     testimonial = True
                 if re.fullmatch(r"(?:our )?(?:team|founders|leadership)", line, re.I):
@@ -409,14 +429,14 @@ def extract_official(company, pages):
         for item in people:
             unique_people.setdefault(normalized(item["name"]), []).append(item)
         for href, label in parser.links:
-            if href.startswith("mailto:") and (email := business_email(href)):
+            if href.startswith("mailto:") and (email := business_email(href, label)):
+                kind = email_channel_kind(email, label)
                 recipient = unique_people.get(normalized(label), [])
-                if recipient and len({normalized(item["title"]) for item in recipient}) == 1 and not GENERIC.fullmatch(email.split("@")[0]):
+                if recipient and len({normalized(item["title"]) for item in recipient}) == 1 and not kind:
                     recipient[0]["emails"].append(email)
                     recipient[0]["evidence"][0]["emails"].append(email)
                     recipient[0]["evidence"][0]["quote"] += f" A mailto link labelled {label} lists {email}."
-                else:
-                    kind = "Recruitment email" if re.search(r"careers?|recruit|hiring|jobs?|talent|intern", email.split("@")[0] + " " + label, re.I) else "Company email"
+                elif kind:
                     channel(email, source, f"{label or 'Published mailto link'}: {email}", kind)
                 continue
             if (url := profile_url(href)):
@@ -436,11 +456,12 @@ def extract_official(company, pages):
                 if kind:
                     channel(target, source, label or urlsplit(target).path, kind)
         attached = {email.casefold() for item in people for email in item["emails"]}
-        for email in normalize_published_emails(" ".join(parser.text)):
-            email = business_email(email)
-            if email and email.casefold() not in attached and GENERIC.fullmatch(email.split("@", 1)[0]):
-                kind = "Recruitment email" if re.match(r"careers?|recruit|hiring|jobs?|talent|intern|hr", email.split("@", 1)[0], re.I) else "Company email"
-                channel(email, source, email, kind)
+        for line in "".join(parser.text).splitlines():
+            for email in normalize_published_emails(line):
+                label = line.partition(email)[0][-100:] if email in line else line[:100]
+                email = business_email(email, label)
+                if email and email.casefold() not in attached and (kind := email_channel_kind(email, label)):
+                    channel(email, source, " ".join(line.split()), kind)
         contacts.extend(people)
     return contacts, channels
 

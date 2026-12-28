@@ -5,10 +5,12 @@ import json
 import os
 import re
 import sqlite3
+import unicodedata
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -496,12 +498,28 @@ def companies(q: str = Query("", max_length=160), watchlist: bool = False, dismi
 @router.post("/companies/import", status_code=201)
 def import_company(payload: ManualCompany):
     # Manual provenance URLs are references only. No user-supplied URL is fetched.
+    name_key = " ".join(unicodedata.normalize("NFKC", payload.name).casefold().split())
+    website_host = (urlsplit(payload.website).hostname or "").removeprefix("www.") if payload.website else None
+    existing_id = None
+    for company in store.companies():
+        names = [company["name"], *company.get("aliases", [])]
+        if any(" ".join(unicodedata.normalize("NFKC", name).casefold().split()) == name_key for name in names):
+            existing_id = company["id"]
+            break
+        if website_host and ((company.get("domain") or "").removeprefix("www.") == website_host):
+            existing_id = company["id"]
+            break
     candidate = Candidate(manual_key(payload.name, payload.source_url), payload.name, payload.source_url, payload.excerpt,
                           payload.website, payload.location, payload.stage, payload.size,
                           datetime.combine(payload.published, datetime.min.time(), tzinfo=timezone.utc).isoformat() if payload.published else None,
                           company_status=payload.company_status, industry=payload.industry, founded=payload.founded,
-                          founder=payload.remote)
-    company_id, created, _, _ = store.upsert("manual", candidate)
+                          founder=payload.founder, remote=payload.remote)
+    if existing_id:
+        store.add_manual_source(existing_id, candidate)
+        company_id = existing_id
+        created = False
+    else:
+        company_id, created, _, _ = store.upsert("manual", candidate)
     company = find(store.companies(company_id))
     return company | {"id": company_id, "created": created}
 

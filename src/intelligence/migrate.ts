@@ -23,6 +23,23 @@ export function migrateOpportunity(record: Opportunity): Opportunity {
     sourcePageUrl: record.sourcePageUrl,
     externalLinks: record.externalLinks,
     publishedAt: record.publishedAt,
+    source: record.source,
+    captureType: record.captureType,
+    employmentType: record.employmentType,
+    location: record.location,
+    workMode: record.workMode,
+    compensation: record.compensation,
+    requirements: record.requirements,
+    technicalSkills: record.technicalSkills,
+    applicationInstructions: record.applicationInstructions,
+    companyWebsite: record.companyWebsite,
+    applicationSubmitted: record.applicationSubmitted,
+    sourceNotes: record.sourceNotes,
+    productDescription: record.productDescription,
+    industry: record.industry,
+    teamSize: record.teamSize,
+    ycBatch: record.ycBatch,
+    founders: record.founders,
     signalCategory: record.signalCategory ?? classifyLinkedInSignal(source),
     companyCandidates: record.companyCandidates ?? extractLinkedInCompanyCandidates({ text: source, companyName: record.companyName }),
   };
@@ -65,6 +82,23 @@ export function reprocessOpportunity(record: Opportunity): Opportunity {
     sourcePageUrl: record.sourcePageUrl,
     externalLinks: record.externalLinks,
     publishedAt: record.publishedAt,
+    source: record.source,
+    captureType: record.captureType,
+    employmentType: record.employmentType,
+    location: record.location,
+    workMode: record.workMode,
+    compensation: record.compensation,
+    requirements: record.requirements,
+    technicalSkills: record.technicalSkills,
+    applicationInstructions: record.applicationInstructions,
+    companyWebsite: record.companyWebsite,
+    applicationSubmitted: record.applicationSubmitted,
+    sourceNotes: record.sourceNotes,
+    productDescription: record.productDescription,
+    industry: record.industry,
+    teamSize: record.teamSize,
+    ycBatch: record.ycBatch,
+    founders: record.founders,
     signalCategory: record.signalCategory ?? classifyLinkedInSignal(source),
     companyCandidates: record.companyCandidates ?? extractLinkedInCompanyCandidates({ text: source, companyName: record.companyName }),
   };
@@ -79,6 +113,11 @@ export function reprocessOpportunity(record: Opportunity): Opportunity {
     ...(corrections.duration ? { duration: corrections.duration as FieldEvidence } : {}),
     ...(corrections.applicationDeadline ? { applicationDeadline: corrections.applicationDeadline as FieldEvidence } : {}),
   };
+  if (record.selectionText) {
+    for (const field of Object.keys(corrections)) {
+      if (field in extracted) Object.assign(structured, { [field]: record.structured[field as keyof StructuredFields] });
+    }
+  }
 
   return {
     ...record,

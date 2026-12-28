@@ -138,12 +138,12 @@ class Tavily:
         self.key = key
         self.transport = transport
 
-    async def search(self, query, limit, limits):
+    async def search(self, query, limit, limits, *, exclude_domains=()):
         data = await request_json("POST", "https://api.tavily.com/search", limits, transport=self.transport,
                                   headers={"Authorization": "Bearer " + self.key}, json={
                                       "query": query, "topic": "general", "search_depth": "basic", "auto_parameters": False,
                                       "max_results": limit, "include_answer": False, "include_raw_content": False,
-                                      "include_images": False, "exclude_domains": ["linkedin.com"],
+                                      "include_images": False, "exclude_domains": list(dict.fromkeys(["linkedin.com", *exclude_domains])),
                                   })
         return parse_hits(data.get("results") if isinstance(data, dict) else None, limit)
 

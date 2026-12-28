@@ -1,0 +1,30 @@
+:where(html[data-internradar-interface], [data-internradar-capture-button="true"]) {
+  color-scheme: light;
+
+  --background: #FFFFFF;
+  --surface: #FFFFFF;
+  --surface-secondary: #F3F5F8;
+  --surface-hover: #E9EDF2;
+  --border: #DCE1E8;
+  --border-strong: #B8C0CB;
+
+  --primary: #40222E;
+  --primary-hover: #321A24;
+  --primary-foreground: #FFFFFF;
+  --text-primary: #222226;
+  --text-secondary: #626773;
+  --text-muted: #717784;
+
+  --accent: #C0D6ED;
+  --accent-hover: #ACC6E2;
+  --accent-soft: #E6EFF8;
+  --accent-muted: #B8C0CB;
+  --accent-foreground: #40222E;
+
+  --success: #486344;
+  --success-background: #E4EBDD;
+  --warning: #89652F;
+  --warning-background: #F1E7D4;
+  --error: #A65369;
+  --error-background: #F8EDF1;
+}

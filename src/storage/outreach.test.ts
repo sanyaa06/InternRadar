@@ -13,6 +13,15 @@ describe('Gmail outreach composition', () => {
     expect(composed.url).toContain('su=Summer+2027+internship+inquiry');
   });
 
+  it('requires confirmed application history as well as the post-application purpose', () => {
+    const ordinary = templateDraft(createDraft({ company: 'Acme', role: 'Backend Intern', advertised: true }));
+    expect(ordinary.body).not.toContain('I applied');
+    expect(templateDraft(createDraft({ purpose: 'Follow-up introduction after applying' })).body).not.toContain('I applied');
+    const applied = templateDraft(createDraft({ company: 'Acme', role: 'Backend Intern', advertised: true,
+      applicationConfirmed: true, applicationPlatform: 'Wellfound', purpose: 'Follow-up introduction after applying' }));
+    expect(applied.body).toContain('I applied for Backend Intern at Acme through Wellfound');
+  });
+
   it('validates recipients and supports reusable templates', () => {
     expect(recipients('one@acme.test, two@acme.test')).toEqual(['one@acme.test', 'two@acme.test']);
     expect(() => recipients('not-an-email')).toThrow('Enter valid email addresses');

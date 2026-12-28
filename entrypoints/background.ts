@@ -3,18 +3,19 @@ import type { OpportunityDraft } from '@/src/types/opportunity';
 import { mergeAIExtraction } from '@/src/intelligence/mergeAI';
 import { analyzeWithBackend } from '@/src/intelligence/backendClient';
 import { warningSeverity } from '@/src/intelligence/quality';
+import { registerSelectionMenu } from '@/src/intelligence/selectionCapture';
 import { classifyLinkedInSignal, extractLinkedInCompanyCandidates, importLinkedInCompanies } from '@/src/intelligence/linkedinSignals';
 
 declare const chrome: typeof browser;
 
 export default defineBackground(() => {
+  registerSelectionMenu(browser);
   void recoverInterruptedAnalyses();
-  const enableActionSidePanel = async (): Promise<void> => {
-    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+  const useToolbarPopup = () => {
+    void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => undefined);
   };
-
-  void enableActionSidePanel();
-  browser.runtime.onInstalled.addListener(() => void enableActionSidePanel());
+  useToolbarPopup();
+  browser.runtime.onInstalled.addListener(useToolbarPopup);
 
   browser.runtime.onMessage.addListener((message: unknown) => {
     const recapture = message as { type?: string; id?: string; tabId?: number } | null;
@@ -33,7 +34,10 @@ export default defineBackground(() => {
           if (result.saved && result.opportunity) {
             const category = classifyLinkedInSignal(message.draft.text);
             if (category !== 'Unrelated post') {
-              await importLinkedInCompanies(message.draft, extractLinkedInCompanyCandidates(message.draft), category);
+              const companies = await importLinkedInCompanies(message.draft, extractLinkedInCompanyCandidates(message.draft), category);
+              const company = companies.length === 1 ? companies[0] : undefined;
+              if (company) await updateOpportunityIf(result.opportunity.id, item => !item.startupId,
+                item => ({ ...item, startupId: company.companyId }));
             }
             const setting = await browser.storage.local.get('internradar_auto_ai');
             if (setting.internradar_auto_ai === true) {

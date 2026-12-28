@@ -1,0 +1,28 @@
+# Jarwal News investigation audit
+
+This audit uses the saved local investigation `e984d717d5cb4611af1aa25ed5c0466d` and its six Tavily cache entries. The run started at 15:22:18 UTC on December 27, 2026. The query-to-response mapping was confirmed by recomputing the six cache keys. Result labels below summarize the cached entries. The audit omits unrelated personal contact details.
+
+## Queries and returned results
+
+Each query was a live cache miss and returned six results. The cache holds 36 result occurrences across 33 distinct URLs. The site-level reasons below are inferred from the saved stages, cached excerpts, and code that produced the run. Individual rejection reasons were not logged by that version.
+
+| Query in execution order | Cached results in returned order | Disposition |
+| --- | --- | --- |
+| `"jarwal news" official website product company founders` | Jarwal Group Instagram; Press Release News funding announcement; Jarwal Group About; Jarwal Mail About; Jarwal Group homepage; Jarwal News homepage | The first five concerned the group or another brand and did not corroborate the News domain. The sixth named Jarwal News in its title. Its excerpt consisted of general headlines and supplied neither the explicit cross-domain corroboration nor the brand-specific topic evidence required by the old resolver. |
+| `"jarwal news" web developer official careers` | Ishan Jarwal portfolio; portfolio projects; Ishan Jarwal DEV profile; Australian job-advertisement news article on news.jarwal.in; WebJaal Instagram recruiting post; Jarwal Group IssueWire investment release | The first three were a personal portfolio or profile. The fourth covered job-market statistics. The fifth was a different employer and the sixth concerned group investment. The vacancy matcher accepted none. |
+| `"jarwal news" product technical docs funding engineering careers CTO` | Boast CTO tax-credit guide; Analytics Insight CPO/CTO article; EvolvingEdge VP Engineering role; NEAR Founders Club role; TinyCTO handbook; Fondo startup CTO salary article | No result established a link to Jarwal News. |
+| `"jarwal news" official API documentation engineering technology` | OpsMatters API documentation article; RevTek Java API documentation paper; Springer API documentation paper; arXiv paper; Academia.edu API documentation paper; uWaterloo API news documentation on GitHub | No result described Jarwal News or its technology. |
+| `"jarwal news" founders CTO engineering lead official contact` | Jarwal Group About; Jarwal Group homepage; Jarwal Mail About; EnlightLab co-founder article; Jawaid Gadiwala portfolio; Founders Factory job on Startup Jobs | The first three supplied group or mail-business context. The other three concerned unrelated companies or people. The contact extractor required an explicit role at Jarwal News, so it did not attribute the group founder to the publication. |
+| `"jarwal news" careers HR technical recruiter talent acquisition recruitment email` | Google Groups HR jobs thread; AIApply talent acquisition guide; LotusFlare recruitment listing; Wiza recruiter profile; Jobicy recruiter guide; Frontlines Media talent acquisition guide | None supplied a professional role or recruitment inbox for Jarwal News. |
+
+## Saved decisions and root cause
+
+- **Identity.** The first search returned `jarwalnews.com`. The investigation saved the user-confirmed company name with an empty website and no corroborating identity evidence. The old resolver required its strict textual corroboration before it would retrieve the candidate site. This prevented direct verification of the promising first result.
+- **Official pages.** The saved research report had no company website, no official page excerpts, and no page cache hits. Contact discovery was called with official-page retrieval disabled for the unresolved domain and recorded zero pages retrieved. The run never checked the publisher information or terms pages. This is distinct from a fetch attempt being blocked by robots, TLS, or DNS.
+- **Contacts.** No people, addresses, or channels were accepted. The first search contained an explicit founder association with Jarwal Group. The workflow lacked a parent relationship and scoped contact matching to Jarwal News. The cached responses did not supply the publisher-page evidence needed to associate the corporate and newsroom channels with their respective organizations. Neither channel establishes a recruitment inbox.
+- **Budget and cache.** Every query consumed one credit. There were no provider errors or query cache hits in this run. The six results sets were cached and pooled across stages. Fixed stage allocations still launched increasingly generic queries after the identity gate failed. Pooling returned URLs by itself did not establish source relevance.
+- **Technical fit.** The report contained zero company evidence excerpts. The local scorer received an essentially empty technical description and returned zero, which the UI displayed as a measured fit score.
+
+The primary failure was company grounding and the handoff from a promising search result to official verification. Broad fallback queries then wasted credits. The evidence supports neither a Tavily outage nor a confirmed corresponding Web Developer vacancy.
+
+The sanitized offline replay retains the initial homepage lead and uses synthetic publisher and parent pages. It verifies the publication, keeps the parent founder and corporate channel separate from the editorial channel, classifies privacy mail as unsuitable for outreach, and reports unknown fit. The replay uses two credits including one scoped vacancy search. It does not predict the results of a live rerun.

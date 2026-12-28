@@ -36,6 +36,23 @@ def company_row(store, company):
     return store.companies(company)[0]
 
 
+def test_workspace_contact_library_is_read_only_and_filters_channels(setup):
+    store, company, repository = setup
+    repository.persist(company, extract_existing(company_row(store, company), []), [
+        {"kind": "Recruitment email", "value": "careers@example.com", "url": "https://example.com/careers",
+         "quote": "Recruitment email: careers@example.com"},
+    ])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        path = "/api/v1/discovery/contacts/library"
+        result = client.get(path, params={"company": "Example"}).json()
+        assert result["total"] == 3
+        assert {item["kind"] for item in result["items"]} == {"person", "channel"}
+        channels = client.get(path, params={"role": "recruitment"}).json()
+        assert channels["total"] == 1
+        assert channels["items"][0]["data"]["value"] == "careers@example.com"
+        assert repository.runs(company, kind="discovery") == []
+
+
 def test_stored_evidence_roles_and_founder_history(setup):
     store, company, repository = setup
     row = company_row(store, company)

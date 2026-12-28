@@ -55,13 +55,13 @@ const freshProject: Project = { name: '', description: '', technologies: [], eng
 const terms = (value: string) => value.split(',').map(item => item.trim()).filter(Boolean);
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'Research request failed.';
 
-export function ResearchSettings({ onProfileSaved }: { onProfileSaved: () => void }) {
+export function ResearchSettings({ onProfileSaved, mode = 'all' }: { onProfileSaved: () => void; mode?: 'all' | 'profile' | 'providers' }) {
   const [profile, setProfile] = useState<Profile>();
   const [providers, setProviders] = useState<Provider[]>([]);
   const [usage, setUsage] = useState<Record<string, Usage>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(mode === 'profile');
   useEffect(() => {
     if (!open) return;
     let current = true;
@@ -97,10 +97,10 @@ export function ResearchSettings({ onProfileSaved }: { onProfileSaved: () => voi
       .then(() => request<Record<string, Usage>>('/ai/usage')).then(result => { setUsage(result); setNotice('Local limits saved.'); })
       .catch(error => setError(errorText(error)));
   }
-  return <details onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>Technical profile and AI budgets</summary>
+  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{mode === 'profile' ? 'Technical profile' : mode === 'providers' ? 'AI providers and budgets' : 'Technical profile and AI budgets'}</summary>
     {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
-    {profile && <form className="discovery-form" onSubmit={saveProfile}>
+    {mode !== 'providers' && profile && <form className="discovery-form" onSubmit={saveProfile}>
       <div className="tracker-filters">
         {TERMS.map(([key, label]) => <label key={key}>{label}<input name={key} defaultValue={profile[key].join(', ')} /></label>)}
         <label>Remote preference<input name="remote" defaultValue={profile.remote} /></label>
@@ -123,8 +123,8 @@ export function ResearchSettings({ onProfileSaved }: { onProfileSaved: () => voi
       <p>Clear a project name and save to remove it. You can review and approve the excerpt before each research request.</p>
       <button className="primary-button">Save technical profile</button>
     </form>}
-    <p>Daily counters use UTC and track local requests and token usage. Provider quota is separate.</p>
-    {providers.map(provider => {
+    {mode !== 'profile' && <p>Daily counters use UTC and track local requests and token usage. Provider quota is separate.</p>}
+    {mode !== 'profile' && providers.map(provider => {
       const value = usage[provider.provider];
       if (!value) return null;
       return <form className="discovery-form" key={provider.provider} onSubmit={event => saveBudget(event, provider.provider)}>

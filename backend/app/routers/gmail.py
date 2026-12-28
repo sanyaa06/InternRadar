@@ -144,8 +144,11 @@ class DraftRequest(EmailConsent):
     contact: str | None = Field(None, max_length=120)
     contact_role: str | None = Field(None, max_length=130)
     email_purpose: Literal["Advertised internship", "Speculative outreach", "Founder or CTO outreach", "Recruiter outreach",
-                           "Referral request", "Follow-up", "Recruiter reply"]
+                           "Referral request", "Follow-up introduction after applying", "Follow-up", "Recruiter reply"]
     advertised: bool = False
+    application_confirmed: bool = False
+    application_platform: str = Field("", max_length=40)
+    vacancy_evidence: str = Field("", max_length=1500)
     availability: str = Field("", max_length=180)
     linkedin_post_text: str = Field("", max_length=5000)
     linkedin_post_url: str = Field("", max_length=1000)
@@ -365,9 +368,14 @@ async def analyze_email(message_id: str, payload: EmailConsent):
 
 @router.post("/draft")
 async def personalize(payload: DraftRequest):
+    purpose = payload.email_purpose
+    if purpose == "Follow-up introduction after applying" and not payload.application_confirmed:
+        purpose = "Speculative outreach"
     context = {"company": payload.company, "role": payload.role, "contact_name": payload.contact,
                "contact_role": payload.contact_role, "advertised": payload.advertised,
-               "purpose": payload.email_purpose, "availability": payload.availability,
+               "purpose": purpose, "availability": payload.availability,
+               "application_confirmed": payload.application_confirmed, "application_platform": payload.application_platform,
+               "vacancy_evidence": payload.vacancy_evidence,
                "linkedin_post_text": payload.linkedin_post_text,
                "linkedin_post_url": payload.linkedin_post_url,
                "linkedin_author": payload.linkedin_author,

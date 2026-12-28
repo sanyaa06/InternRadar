@@ -87,7 +87,7 @@ async def rejected_request(response, provider):
     return ResearchProviderError(kind, f"{detail} ({safe_code})" if safe_code != "unclassified" else detail)
 
 
-async def generate(endpoint, prompt, transport=None):
+async def generate(endpoint, prompt, transport=None, *, schema=WIRE_SCHEMA):
     """One HTTP attempt, with no tools, retries, redirects or service-tier escalation."""
     if not endpoint.enabled:
         raise ResearchProviderError("configuration", "Provider requires a model, API key, and free-only confirmation.")
@@ -97,7 +97,7 @@ async def generate(endpoint, prompt, transport=None):
         payload = {"model": endpoint.model, "messages": [{"role": "user", "content": prompt}],
                    "max_completion_tokens": MAX_OUTPUT, "temperature": 0, "service_tier": "on_demand",
                    "response_format": {"type": "json_schema", "json_schema": {
-                       "name": "startup_research", "strict": True, "schema": WIRE_SCHEMA}}}
+                       "name": "internradar_response", "strict": True, "schema": schema}}}
         if endpoint.model in GPT_OSS_MODELS:
             payload["reasoning_effort"] = "low"
     else:
@@ -107,7 +107,7 @@ async def generate(endpoint, prompt, transport=None):
         headers = {"x-goog-api-key": endpoint.key}
         payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {
             "maxOutputTokens": MAX_OUTPUT, "temperature": 0,
-            "responseMimeType": "application/json", "responseJsonSchema": WIRE_SCHEMA}}
+            "responseMimeType": "application/json", "responseJsonSchema": schema}}
     try:
         async with asyncio.timeout(25):
             async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False, transport=transport) as client:

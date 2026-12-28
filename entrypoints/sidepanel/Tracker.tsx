@@ -4,7 +4,9 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { APPLICATION_METHODS, APPLICATION_SOURCES, APPLICATION_STATUSES, CONTACT_TYPES, MANUAL_ACTIVITIES, PRIORITIES, type Application, type ApplicationContact, type ApplicationDraft } from '@/src/types/application';
 import type { Opportunity } from '@/src/types/opportunity';
 import { applications, APPLICATION_STORAGE_KEY, applicationLink, blankApplication, DuplicateApplicationError } from '@/src/storage/applications';
-import { addDays, applicationIndicators, applicationStats, filterApplications, fromOpportunity, localDate, type ApplicationFilters } from '@/src/storage/applicationViews';
+import { addDays, applicationIndicators, filterApplications, fromOpportunity, localDate, type ApplicationFilters } from '@/src/storage/applicationViews';
+import { DataTable } from '@/src/ui/Primitives';
+import { gmailMessages, outreachDrafts, type GmailMessage, type OutreachDraft } from '@/src/storage/outreach';
 
 const categories = ['Internship', 'Job', 'Cold outreach', 'Referral', 'Other'] as const;
 const statusOptions = APPLICATION_STATUSES.map(value => <option key={value}>{value}</option>);
@@ -52,8 +54,9 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : 'Could not save the application.';
 }
 
-export function Tracker({ records, opportunities, loading, storageError }: {
+export function Tracker({ records, opportunities, loading, storageError, applicationId, onSelect }: {
   records: Application[]; opportunities: Opportunity[]; loading: boolean; storageError: string;
+  applicationId?: string; onSelect?: (id?: string) => void;
 }) {
   const [filters, setFilters] = useState<ApplicationFilters>({ archive: 'active', sort: 'updated' });
   const [adding, setAdding] = useState(false);
@@ -64,7 +67,8 @@ export function Tracker({ records, opportunities, loading, storageError }: {
     const id = window.setInterval(() => setClock(new Date()), 60_000);
     return () => window.clearInterval(id);
   }, []);
-  const record = records.find(item => item.id === selected);
+  const record = records.find(item => item.id === (onSelect ? applicationId : selected));
+  const show = (id?: string) => onSelect ? onSelect(id) : setSelected(id);
   const shown = filterApplications(records, filters, clock);
   const companyTypes = [...new Set(records.flatMap(item => item.companyType ?? []))].sort();
   const setFilter = <K extends keyof ApplicationFilters>(key: K, value: ApplicationFilters[K]) =>
@@ -72,10 +76,8 @@ export function Tracker({ records, opportunities, loading, storageError }: {
   return <section className="tracker">
     <div className="section-heading"><h2>Applications</h2><button className="primary-button" onClick={() => setAdding(true)}>Add application</button></div>
     {(error || storageError) && <p role="alert">{error || storageError}</p>}
-    <dl className="tracker-stats">{Object.entries(applicationStats(records, clock)).map(([label, count]) =>
-      <div key={label}><dt>{label}</dt><dd>{count}</dd></div>)}</dl>
     <label className="search-box"><input aria-label="Search applications" placeholder="Company, role, contacts, notes, tags" value={filters.query ?? ''} onChange={event => setFilter('query', event.target.value)} /></label>
-    <div className="tracker-filters">
+    <details><summary>Filters and sorting</summary><div className="tracker-filters">
       {([['status', 'Status', APPLICATION_STATUSES], ['method', 'Method', APPLICATION_METHODS],
         ['companyType', 'Company type', companyTypes], ['priority', 'Priority', PRIORITIES]] as const).map(([key, label, options]) =>
         <label key={key}>{label}<select value={filters[key] ?? ''} onChange={event => setFilter(key, event.target.value)}>
@@ -87,34 +89,28 @@ export function Tracker({ records, opportunities, loading, storageError }: {
       </select></label>
       <label><input type="checkbox" checked={!!filters.due} onChange={event => setFilter('due', event.target.checked)} /> Follow-up due</label>
       <label><input type="checkbox" checked={!!filters.deadline} onChange={event => setFilter('deadline', event.target.checked)} /> Deadline in 7 days</label>
-    </div>
+    </div></details>
     <p aria-live="polite">{loading ? 'Loading applications…' : `${shown.length} ${shown.length === 1 ? 'application' : 'applications'}`}</p>
     {!loading && !shown.length && <p className="empty-state">{records.length ? 'No applications match these filters.' : 'Track a saved opportunity or add a manual application.'}</p>}
-    {shown.map(item => {
+    {!!shown.length && <DataTable label="Applications" headers={['Company', 'Role', 'Application status', 'Outreach', 'Last activity', 'Follow-up', 'Priority']}>{shown.map(item => {
       const flags = applicationIndicators(item, clock);
-      return <article className="opportunity-card tracker-card" key={item.id}>
-        <h3>{item.company || 'Company not identified'}</h3>
-        {item.role && <p>{item.role}</p>}
-        <p>{[item.method, `${item.priority} priority`, flags.awaiting ? 'Awaiting response' : undefined].filter(Boolean).join(' · ')}</p>
-        <div className="structured-summary">
-          {item.submittedDate && <span>Applied {item.submittedDate}</span>}
-          {item.followUpDate && <span>{flags.followUpOverdue ? 'Follow-up overdue' : flags.followUpDue ? 'Follow-up due' : 'Follow-up'} {item.followUpDate}</span>}
-          {item.deadline && <span>{flags.deadlineOverdue ? 'Deadline overdue' : 'Deadline'} {item.deadline}</span>}
-          {item.assessmentDeadline && <span>Assessment {item.assessmentDeadline}</span>}
-          {item.interviewAt && <span>Interview {item.interviewAt.replace('T', ' ')}</span>}
-        </div>
-        <div className="tracker-actions">
-          <select aria-label={`Status for ${item.company || item.role || 'application'}`} value={item.status} onChange={event => {
+      const last = item.activity.at(-1);
+      return <tr key={item.id}>
+        <td data-label="Company"><button className="text-button" onClick={() => show(item.id)}>{item.company || 'Company not identified'}</button></td>
+        <td data-label="Role">{item.role || '—'}</td>
+        <td data-label="Status"><select aria-label={`Status for ${item.company || item.role || 'application'}`} value={item.status} onChange={event => {
             setError('');
             void applications.update(item.id, { status: event.target.value as Application['status'] }).catch(caught => setError(errorText(caught)));
-          }}>{statusOptions}</select>
-          <button className="secondary-button" onClick={() => setSelected(item.id)}>View details</button>
-        </div>
-      </article>;
-    })}
+          }}>{statusOptions}</select></td>
+        <td data-label="Outreach">{item.firstOutreachDate || item.gmailMessageIds?.length ? 'Recorded' : '—'}</td>
+        <td data-label="Last activity">{last ? `${last.type} · ${last.timestamp.slice(0, 10)}` : '—'}</td>
+        <td data-label="Follow-up">{item.followUpDate ? `${item.followUpDate}${flags.followUpOverdue ? ' · Overdue' : flags.followUpDue ? ' · Due' : ''}` : '—'}</td>
+        <td data-label="Priority">{item.priority}</td>
+      </tr>;
+    })}</DataTable>}
     {adding && <ApplicationEditor records={records} onClose={() => setAdding(false)} />}
     {record && <ApplicationEditor key={record.id} records={records} record={record}
-      opportunity={opportunities.find(item => item.id === record.opportunityId)} onClose={() => setSelected(undefined)} />}
+      opportunity={opportunities.find(item => item.id === record.opportunityId)} onClose={() => show()} />}
   </section>;
 }
 
@@ -170,7 +166,7 @@ export function ApplicationEditor({ records, opportunity, record, initialDraft, 
   };
   return <PanelDialog titleId="application-editor-title" onDismiss={onClose}>
     <form className="modal application-editor" onSubmit={save}>
-      <h2 id="application-editor-title">{record ? draft.company || draft.role || 'Application details' : initialDraft?.startupId ? 'Track startup outreach' : opportunity ? 'Track application' : 'Add application'}</h2>
+      <h2 id="application-editor-title">{record ? draft.company || draft.role || 'Application details' : opportunity || initialDraft?.opportunityId ? 'Track application' : initialDraft?.startupId ? 'Track startup outreach' : 'Add application'}</h2>
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       <fieldset disabled={busy}>
@@ -182,15 +178,27 @@ export function ApplicationEditor({ records, opportunity, record, initialDraft, 
           {!selected.length && <p>Enter a custom role below or leave it blank.</p>}
         </fieldset>}
         <div className="tracker-filters">
-          {textFields.map(([key, label]) => key !== 'role' || selected.length < 2 ? <label key={key}>{label}<input
+          {textFields.slice(0, 2).map(([key, label]) => key !== 'role' || selected.length < 2 ? <label key={key}>{label}<input
             type={key.endsWith('Url') || key === 'companyWebsite' ? 'url' : 'text'}
             value={key === 'role' && !roleEdited && selected.length === 1 ? roles.find(role => role.id === selected[0])?.title ?? '' : draft[key] ?? ''}
             onChange={event => { if (key === 'role') setRoleEdited(true); patch({ [key]: event.target.value }); }} /></label> : null)}
+          <label>Contact email<input type="email" value={draft.contacts[0]?.email ?? ''} onChange={event => {
+            const email = event.target.value;
+            if (draft.contacts.length) editContact(0, { email });
+            else patch({ contacts: [{ type: 'Other', email }] });
+          }} /></label>
+          <label>Priority<select value={draft.priority} onChange={event => patch({ priority: event.target.value as ApplicationDraft['priority'] })}>{PRIORITIES.map(value => <option key={value}>{value}</option>)}</select></label>
+        </div>
+        <label>Personal notes<textarea value={draft.notes ?? ''} onChange={event => patch({ notes: event.target.value })} /></label>
+        <details><summary>Advanced details</summary>
+        <div className="tracker-filters">
+          {textFields.slice(2).map(([key, label]) => <label key={key}>{label}<input
+            type={key.endsWith('Url') || key === 'companyWebsite' ? 'url' : 'text'} value={draft[key] ?? ''}
+            onChange={event => patch({ [key]: event.target.value })} /></label>)}
           <label>Category<select value={draft.category} onChange={event => patch({ category: event.target.value as ApplicationDraft['category'] })}>{categories.map(value => <option key={value}>{value}</option>)}</select></label>
           <label>Source<select value={draft.source} onChange={event => patch({ source: event.target.value as ApplicationDraft['source'] })}>{APPLICATION_SOURCES.map(value => <option key={value}>{value}</option>)}</select></label>
           <label>Method<select value={draft.method ?? ''} onChange={event => patch({ method: (event.target.value || undefined) as ApplicationDraft['method'] })}><option value="">Unspecified</option>{APPLICATION_METHODS.map(value => <option key={value}>{value}</option>)}</select></label>
           <label>Status<select value={draft.status} onChange={event => patch({ status: event.target.value as Application['status'] })}>{statusOptions}</select></label>
-          <label>Priority<select value={draft.priority} onChange={event => patch({ priority: event.target.value as ApplicationDraft['priority'] })}>{PRIORITIES.map(value => <option key={value}>{value}</option>)}</select></label>
           <label>Resume version<input list="application-resume-versions" value={draft.resumeVersion ?? ''} onChange={event => patch({ resumeVersion: event.target.value })} /></label>
           <datalist id="application-resume-versions">{versionLabels.map(label => <option key={label} value={label} />)}</datalist>
           {dateFields.map(([key, label]) => <label key={key}>{label}<input type={key === 'interviewAt' ? 'datetime-local' : 'date'} value={draft[key] ?? ''} onChange={event => patch({ [key]: event.target.value })} /></label>)}
@@ -220,8 +228,8 @@ export function ApplicationEditor({ records, opportunity, record, initialDraft, 
           <button type="button" className="secondary-button" onClick={() => patch({ contacts: [...draft.contacts, { type: 'Other' }] })}>Add contact</button>
         </fieldset>
         <label>Tags <span>(comma separated)</span><input value={draft.tags.join(',')} onChange={event => patch({ tags: event.target.value.split(',') })} /></label>
-        <label>Personal notes<textarea value={draft.notes ?? ''} onChange={event => patch({ notes: event.target.value })} /></label>
-        {record && <fieldset><legend>Activity history</legend>
+        </details>
+        {record && <details><summary>Application and follow-up history</summary><fieldset>
           <ol className="tracker-history">{[...record.activity].reverse().map(event => <li key={event.id}>
             <strong>{event.type}</strong> <time dateTime={event.timestamp}>{new Date(event.timestamp).toLocaleString()}</time>
             {event.newStatus && <div>{[event.previousStatus, event.newStatus].filter(Boolean).join(' → ')}</div>}
@@ -245,10 +253,11 @@ export function ApplicationEditor({ records, opportunity, record, initialDraft, 
               setRevision(updated.revision); patch({ archived: updated.archived });
             })}>{draft.archived ? 'Restore application' : 'Archive application'}</button>
           </div>
-        </fieldset>}
+        </fieldset></details>}
+        {record && <ApplicationCorrespondence record={record} />}
       </fieldset>
       {confirmDelete && <p role="alert">Permanently delete this application and its activity history?</p>}
-      <div className="modal-actions tracker-actions">
+      <div className="modal-actions tracker-actions fixed-actions">
         {record && <button type="button" disabled={busy} className="secondary-button" onClick={() => {
           if (!confirmDelete) { setConfirmDelete(true); return; }
           void operate(async () => { await applications.delete(record.id); onClose(); });
@@ -258,6 +267,35 @@ export function ApplicationEditor({ records, opportunity, record, initialDraft, 
         <button type="submit" className="primary-button" disabled={busy}>{record ? 'Save changes' : 'Create application'}</button>
       </div>
     </form>
-    <ComposeEmailButton context={{ company: draft.company, role: draft.role, recipients: [...draft.emails, ...draft.contacts.flatMap(contact => contact.email ? [contact.email] : [])], applicationId: record?.id, startupId: draft.startupId, opportunityId: draft.opportunityId, advertised: draft.category === 'Internship', purpose: draft.category === 'Internship' ? 'Advertised internship' : 'Speculative outreach' }} />
+    <ComposeEmailButton context={{ company: draft.company, role: draft.role, recipients: [...draft.emails, ...draft.contacts.flatMap(contact => contact.email ? [contact.email] : [])], applicationId: record?.id, startupId: draft.startupId, opportunityId: draft.opportunityId, advertised: draft.category === 'Internship',
+      applicationConfirmed: Boolean(record?.submittedDate || record?.status === 'Applied'), applicationPlatform: record?.source,
+      purpose: record?.submittedDate || record?.status === 'Applied' ? 'Follow-up introduction after applying' : draft.category === 'Internship' ? 'Advertised internship' : 'Speculative outreach' }} />
   </PanelDialog>;
+}
+
+function ApplicationCorrespondence({ record }: { record: Application }) {
+  const [open, setOpen] = useState(false);
+  const [drafts, setDrafts] = useState<OutreachDraft[]>();
+  const [messages, setMessages] = useState<GmailMessage[]>();
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void outreachDrafts.list().then(items => {
+      if (active) setDrafts(items.filter(item => item.applicationId === record.id ||
+        Boolean(record.opportunityId && item.opportunityId === record.opportunityId)));
+    }).catch(() => { if (active) setDrafts([]); });
+    void gmailMessages('all', 30).then(value => {
+      if (active) setMessages(value.items.filter(item => item.application_id === record.id));
+    }).catch(() => { if (active) setMessages([]); });
+    return () => { active = false; };
+  }, [open, record.id, record.opportunityId]);
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>Supplementary outreach and correspondence</summary>
+    <p>{record.firstOutreachDate ? `First outreach · ${record.firstOutreachDate}` : 'No first outreach date recorded.'}</p>
+    <h4>Drafts</h4>
+    {drafts?.length ? <ul>{drafts.map(item => <li key={item.id}>{item.subject || 'Untitled draft'}</li>)}</ul> : <p>{drafts ? 'No linked drafts.' : 'Loading drafts…'}</p>}
+    <h4>Cached correspondence</h4>
+    {messages?.length ? <ul>{messages.map(item => <li key={item.id}>{item.subject || 'Message'} · {item.classification}</li>)}</ul>
+      : <p>{messages ? 'No recent correspondence linked to this application.' : 'Loading correspondence…'}</p>}
+  </details>;
 }

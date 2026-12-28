@@ -15,8 +15,9 @@ USER_AGENT = "InternRadarResearch"
 PAGE_BYTES = 192_000
 ROBOTS_BYTES = 32_000
 RELEVANT = re.compile(r"^/(?:products?|platform|solutions?|about(?:-us)?|careers?|jobs|docs|developers?|api)(?:/[a-z0-9_-]+)?/?$", re.I)
-CONTACT_PAGES = re.compile(r"^/(?:about(?:-us)?|team|our-team|people|leadership|contact(?:-us)?|careers?|jobs|human-resources|hr|university-recruiting|campus-recruiting|internships?)(?:/[a-z0-9_-]+)?/?$", re.I)
-BLOCKED = ("linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "github.com", "notion.site")
+CONTACT_PAGES = re.compile(r"^/(?:about(?:-us)?|team|our-team|people|leadership|contact(?:-us)?|careers?|jobs|human-resources|hr|university-recruiting|campus-recruiting|internships?|publisher(?:-information)?|ownership(?:-information)?|masthead|terms-and-conditions(?:-[a-z0-9-]+)?)(?:/[a-z0-9_-]+)?/?$", re.I)
+BLOCKED = ("linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com", "github.com", "notion.site",
+           "wellfound.com", "angel.co", "ycombinator.com", "workatastartup.com")
 
 
 class Page(HTMLParser):
@@ -32,14 +33,16 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
+        # Discover navigation links while keeping navigation text out of source excerpts.
+        if tag == "a" and attributes.get("href") and not any(
+                value in {"script", "style", "template", "noscript", "form"} for value in self.hidden):
+            self.links.append(attributes["href"])
         if tag in self.SKIP:
             self.hidden.append(tag)
         if self.hidden:
             return
         if tag in self.BLOCK:
             self.text.append("\n")
-        if tag == "a" and attributes.get("href"):
-            self.links.append(attributes["href"])
 
     def handle_endtag(self, tag):
         if self.hidden:
@@ -82,7 +85,7 @@ def allowed_by_robots(body, url):
     return True
 
 
-async def collect_pages(website, mode, *, transport=None, resolver=public_addresses, contact_pages=False):
+async def collect_pages(website, mode, *, transport=None, resolver=public_addresses, contact_pages=False, diagnostics=None):
     """Return only source excerpts. No redirects, cross-origin traversal or script execution."""
     async with asyncio.timeout(10):
         website = urlsplit(public_link(website))
@@ -104,23 +107,33 @@ async def collect_pages(website, mode, *, transport=None, resolver=public_addres
         async with httpx.AsyncClient(timeout=3, trust_env=False, follow_redirects=False, transport=transport,
                                      headers={"User-Agent": USER_AGENT}) as client:
             async def get(path, cap, robots=False):
+                record = {"url": origin + path, "status": "failed"}
+                if diagnostics is not None:
+                    diagnostics.append(record)
                 async with client.stream("GET", pinned + path, headers={"Host": host},
                                          extensions={"sni_hostname": host}) as response:
+                    record["reason"] = f"HTTP {response.status_code}"
                     if robots and response.status_code == 404:
+                        record["status"] = "checked"
                         return ""
                     response.raise_for_status()
                     mime = response.headers.get("content-type", "").split(";")[0].strip().lower()
                     if mime not in ({"text/plain"} if robots else {"text/html", "application/xhtml+xml"}):
+                        record["reason"] = "Unexpected content type"
                         raise ValueError("Unexpected content type")
                     body = bytearray()
                     async for chunk in response.aiter_bytes():
                         body.extend(chunk)
                         if len(body) > cap:
+                            record["reason"] = "Response exceeded byte cap"
                             raise ValueError("Official source exceeded the byte cap")
+                    record["status"] = "checked"
                     return body.decode("utf-8", errors="replace")
 
             robots = await get("/robots.txt", ROBOTS_BYTES, True)
             if not allowed_by_robots(robots, origin + "/"):
+                if diagnostics is not None:
+                    diagnostics.append({"url": origin + "/", "status": "rejected", "reason": "robots.txt disallows retrieval"})
                 return []
             html = await get("/", PAGE_BYTES)
             homepage = Page(html)
@@ -140,9 +153,14 @@ async def collect_pages(website, mode, *, transport=None, resolver=public_addres
                 if url.scheme == "https" and url.netloc == host and not url.query and pattern.fullmatch(url.path):
                     choices.append(url.path)
             # Follow only a few explicitly linked same-host product/about/careers/documentation pages.
-            preferred = ("/team", "/leadership", "/people", "/contact", "/careers", "/jobs", "/internships", "/hr") if contact_pages else ("/product", "/platform", "/solutions")
-            priority = lambda path: (not path.startswith(preferred), path)
-            permitted = [path for path in sorted(set(choices), key=priority) if allowed_by_robots(robots, origin + path)]
+            preferred = ("/publisher", "/ownership", "/masthead", "/contact", "/about", "/team", "/leadership", "/people", "/careers", "/jobs", "/internships", "/hr") if contact_pages else ("/product", "/platform", "/solutions")
+            priority = lambda path: (next((index for index, prefix in enumerate(preferred) if path.startswith(prefix)), len(preferred)), path)
+            permitted = []
+            for path in sorted(set(choices), key=priority):
+                if allowed_by_robots(robots, origin + path):
+                    permitted.append(path)
+                elif diagnostics is not None:
+                    diagnostics.append({"url": origin + path, "status": "rejected", "reason": "robots.txt disallows retrieval"})
             if contact_pages:
                 results.append({"url": origin + "/", "html": html})
             else:

@@ -13,6 +13,27 @@ from app.providers.gemini import generation_schema
 import app.routers.intelligence as intelligence_router
 
 
+def test_selection_enrichment_requires_consent_and_only_returns_sourced_values(tmp_path, monkeypatch):
+    from app.providers.research import Endpoint
+    from app.services.discovery import DiscoveryStore
+
+    store = DiscoveryStore(str(tmp_path / "selection.sqlite3"))
+    monkeypatch.setattr(intelligence_router.discovery, "store", store)
+    generate = AsyncMock(return_value=('{"company":"Cedar Labs","role":"Invented Engineer"}', {"total": 30}))
+    monkeypatch.setattr(intelligence_router, "generate", generate)
+    endpoint = Endpoint("gemini", "gemini-test", "fake", True)
+    monkeypatch.setattr(intelligence_router, "endpoints", lambda: {"gemini": endpoint})
+    payload = {"text": "Company: Cedar Labs", "provider": "gemini"}
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert client.post("/api/v1/intelligence/selection", json=payload).status_code == 422
+        generate.assert_not_called()
+        response = client.post("/api/v1/intelligence/selection", json={**payload, "consent": True})
+    assert response.status_code == 200
+    assert response.json() == {"company": "Cedar Labs"}
+    generate.assert_awaited_once()
+    assert intelligence_router.ResearchService(store).usage("gemini")["completed"] == 1
+
+
 class MockProvider(AIProvider):
     name = "mock"
     model = "mock-model"

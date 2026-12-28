@@ -5,7 +5,7 @@ import { applications } from '@/src/storage/applications';
 import { gmailContext, gmailMessages, gmailReview, gmailSettings, gmailStatus, gmailSync, outreachApi, type GmailMessage, type GmailStatus } from '@/src/storage/outreach';
 import { useComposer } from './OutreachComposer';
 
-export function GmailInbox({ records }: { records: Application[] }) {
+export function GmailInbox({ records, settingsOnly = false }: { records: Application[]; settingsOnly?: boolean }) {
   const openComposer = useComposer();
   const [status, setStatus] = useState<GmailStatus>();
   const [messages, setMessages] = useState<GmailMessage[]>([]);
@@ -19,7 +19,7 @@ export function GmailInbox({ records }: { records: Application[] }) {
     try {
       const [nextStatus, nextMessages] = await Promise.all([
         gmailStatus(),
-        gmailMessages(view),
+        settingsOnly ? Promise.resolve({ items: [] }) : gmailMessages(view),
       ]);
       setStatus(nextStatus);
       setMessages(nextMessages.items);
@@ -30,6 +30,7 @@ export function GmailInbox({ records }: { records: Application[] }) {
 
   useEffect(() => { void refresh(); }, [view]);
   useEffect(() => {
+    if (settingsOnly) return;
     const context = records.map(record => ({
       id: record.id,
       company: record.company,
@@ -41,7 +42,7 @@ export function GmailInbox({ records }: { records: Application[] }) {
       threads: [...record.gmailThreadIds ?? [], ...record.gmailMessageIds ?? []],
     }));
     void gmailContext(context).catch(() => undefined);
-  }, [records]);
+  }, [records, settingsOnly]);
 
   const linked = useMemo(() => new Map(records.map(record => [record.id, record])), [records]);
 
@@ -104,7 +105,7 @@ export function GmailInbox({ records }: { records: Application[] }) {
   }
 
   return <section className="gmail-inbox">
-    <div className="section-heading"><h2>Gmail</h2>{status?.connected && <button className="secondary-button" disabled={busy} onClick={() => void sync()}>Sync Gmail</button>}</div>
+    {!settingsOnly && <div className="section-heading"><h2>Gmail</h2>{status?.connected && <button className="secondary-button" disabled={busy} onClick={() => void sync()}>Sync Gmail</button>}</div>}
     {!status ? <p className="empty-state">Checking Gmail connection…</p> : !status.connected ? <div className="empty-state">
       <h3>Read-only Gmail inbox</h3>
       <p>Connect a Gmail account to detect sent outreach and recruitment replies. InternRadar never sends or deletes email.</p>
@@ -115,9 +116,9 @@ export function GmailInbox({ records }: { records: Application[] }) {
       <p>{status.account} · {status.last_sync ? `Last sync ${new Date(status.last_sync).toLocaleString()}` : 'Not synchronized yet'}</p>
       {status.last_result?.errors?.length ? <p role="alert">{status.last_result.errors.join(' ')}</p> : null}
       <div className="tracker-filters">
-        <label>View<select value={view} onChange={event => setView(event.target.value)}>
+        {!settingsOnly && <label>View<select value={view} onChange={event => setView(event.target.value)}>
           {['all', 'sent', 'replies', 'unmatched', 'action', 'interviews', 'assessments', 'rejections'].map(value => <option key={value} value={value}>{(value[0]?.toUpperCase() ?? '') + value.slice(1)}</option>)}
-        </select></label>
+        </select></label>}
         <label><input type="checkbox" checked={status.periodic} onChange={event => void action(async () => {
           const next = await gmailSettings(event.target.checked, status.interval, status.followup_days);
           setStatus(previous => previous ? { ...previous, periodic: Boolean(next && typeof next === 'object' && 'periodic' in next ? (next as { periodic: boolean }).periodic : event.target.checked) } : previous);
@@ -126,7 +127,7 @@ export function GmailInbox({ records }: { records: Application[] }) {
       <div className="tracker-actions"><button className="secondary-button" disabled={busy} onClick={() => void disconnect()}>Disconnect</button></div>
     </>}
     {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
-    {status?.connected && !messages.length && <p className="empty-state">No relevant correspondence in this view.</p>}
+    {!settingsOnly && status?.connected && !messages.length && <p className="empty-state">No relevant correspondence in this view.</p>}
     {messages.map(message => <article className="opportunity-card" key={message.id}>
       <div className="card-meta"><span>{message.direction === 'sent' ? 'Sent outreach' : message.classification}</span><time>{new Date(message.date).toLocaleString()}</time></div>
       <h3>{message.subject || 'No subject'}</h3>

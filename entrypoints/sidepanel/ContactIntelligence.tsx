@@ -46,7 +46,8 @@ function SourceLink({ url, label }: { url?: string | null; label: string }) {
   return href ? <a href={href} target="_blank" rel="noreferrer">{label}</a> : null;
 }
 
-export function ContactIntelligence({ draft, records, onTrack }: {
+export function ContactIntelligence({ draft, records, onTrack, initiallyOpen = false }: {
+  initiallyOpen?: boolean;
   draft: ApplicationDraft & { startupId: string }; records: Application[]; onTrack: (draft: ApplicationDraft) => void;
 }) {
   const companyId = draft.startupId;
@@ -55,7 +56,7 @@ export function ContactIntelligence({ draft, records, onTrack }: {
   const [run, setRun] = useState<Run>();
   const [analysisRun, setAnalysisRun] = useState<Run>();
   const [busy, setBusy] = useState(false);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen);
   const [officialPages, setOfficialPages] = useState(true);
   const [webSearch, setWebSearch] = useState(false);
   const [emailOnly, setEmailOnly] = useState(false);
@@ -174,7 +175,7 @@ export function ContactIntelligence({ draft, records, onTrack }: {
   const first = visible.find(contact => contact.role_status !== 'Historical');
   const allowed = providers.some(item => item.available && (provider === 'auto' || item.provider === provider));
 
-  return <details className="discovery-form" onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details className="discovery-form" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Contact intelligence</summary>
     {!open ? null : <div className="discovery-form">
       <label><input type="checkbox" checked={officialPages} onChange={event => setOfficialPages(event.target.checked)} /> Check permitted official company pages</label>
@@ -229,10 +230,13 @@ export function ContactIntelligence({ draft, records, onTrack }: {
       {!!selection.length && <button className="primary-button" onClick={() => onTrack(withOutreachContacts(draft, contacts.filter(item => selection.includes(item.id))))}>Track outreach to selected ({selection.length})</button>}
       {visible.map(contact => {
         const tracked = matchingContactApplications(records, contact);
-        return <article className="opportunity-card" key={contact.id}>
+        return <article className="contact-row" key={contact.id}>
           <h4>{contact.name}</h4>
           <p>{contact.title || 'Role unconfirmed'} · {draft.company} · {contact.role_status}</p>
           <p>{contact === first ? 'Recommended first contact · ' : ''}Outreach relevance {Math.max(0, contact.score - outreachPenalty(contact))}/100 · {contact.freshness}</p>
+          {contact.emails.length ? <p>{contact.emails.join(' · ')}</p> : <p className="muted">No published email</p>}
+          <ComposeEmailButton context={{ company: draft.company, companyId: draft.startupId, startupId: draft.startupId, role: draft.role, contact: contact.name, contactRole: contact.title, recipients: contact.emails, purpose: 'Founder or CTO outreach' }} />
+          <details><summary>Contact evidence and actions</summary>
           <p>{contact.reasons.join(' · ')}</p>
           {outreachPenalty(contact) > 0 && <p>Previous outreach in Tracker lowers this contact’s priority.</p>}
           <p>{contact.outreach}{tracked.length ? ` · ${tracked.length} tracked (${tracked.map(item => item.status).join(', ')})` : ''}</p>
@@ -255,7 +259,6 @@ export function ContactIntelligence({ draft, records, onTrack }: {
             })}>{contact.saved ? 'Unsave' : 'Save contact'}</button>
             <button className="secondary-button" onClick={() => setEditor(contact)}>Edit contact</button>
             <button className="primary-button" onClick={() => onTrack(withOutreachContacts(draft, [contact]))}>Track outreach</button>
-            <ComposeEmailButton context={{ company: draft.company, companyId: draft.startupId, startupId: draft.startupId, role: draft.role, contact: contact.name, contactRole: contact.title, recipients: contact.emails, purpose: 'Founder or CTO outreach' }} />
             {contacts.length > 1 && <button className="secondary-button" onClick={() => setMerge(merge === contact.id ? undefined : contact.id)}>Merge duplicate</button>}
             <button className="secondary-button" disabled={busy} onClick={() => {
               if (confirmDelete !== contact.id) { setConfirmDelete(contact.id); return; }
@@ -278,6 +281,7 @@ export function ContactIntelligence({ draft, records, onTrack }: {
           </select></label><button className="secondary-button" disabled={busy}>Confirm merge</button></form>}
           <label><input type="checkbox" checked={selection.includes(contact.id)} onChange={event =>
             setSelection(previous => event.target.checked ? [...previous, contact.id] : previous.filter(id => id !== contact.id))} /> Select for shared outreach</label>
+          </details>
         </article>
       })}
       {!!contacts.length && <details onToggle={event => setAnalysisOpen(event.currentTarget.open)}>

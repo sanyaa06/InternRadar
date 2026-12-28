@@ -53,6 +53,34 @@ describe('opportunity storage without a permalink', () => {
     expect(await getOpportunities()).toHaveLength(2);
   });
 
+  it('deduplicates the same selection and keeps reviewed fields and distinct listings on a shared page', async () => {
+    const originalUrl = 'https://example.test/careers?team=engineering';
+    const draft = {
+      source: 'Company careers', captureType: 'Opportunity', employmentType: 'Full-time / Internship',
+      originalUrl, sourcePageUrl: originalUrl, text: 'Role: Engineer', selectionText: 'Role: Engineer',
+      companyName: 'Cedar Labs', sourceRole: 'Backend Engineer', location: 'Pune',
+    } as const;
+    const first = await saveOpportunity(draft);
+    expect(first.opportunity).toMatchObject({ category: 'Job opening', rawText: draft.selectionText,
+      structured: { location: { value: 'Pune' }, roleTitles: [{ title: 'Backend Engineer' }] } });
+    expect((await saveOpportunity(draft)).duplicate).toBe(true);
+    expect((await saveOpportunity({ ...draft, text: 'Role: Analyst', selectionText: 'Role: Analyst' })).saved).toBe(true);
+  });
+
+  it('uses the Wellfound listing ID for deduplication and preserves reviewed roles and the original link', async () => {
+    const originalUrl = 'https://wellfound.com/company/cedar/jobs/123-not-the-role?ref=feed';
+    const draft = { source: 'Wellfound', captureType: 'Opportunity', text: 'Cedar Labs',
+      companyName: 'Cedar Labs', originalUrl, sourcePageUrl: originalUrl } as const;
+    const first = await saveOpportunity(draft);
+    expect(first.opportunity?.structured.roleTitles).toEqual([]);
+    const corrected = { id: 'reviewed-role', title: 'Backend Intern', confidence: 'high' as const, evidence: ['User confirmed'] };
+    await updateOpportunityIf(first.opportunity!.id, () => true, item => ({
+      ...item, structured: { ...item.structured, roleTitles: [corrected] }, userCorrections: { roleTitles: [corrected] },
+    }));
+    const duplicate = await saveOpportunity({ ...draft, originalUrl: 'https://www.wellfound.com/jobs/123-new-slug', sourceRole: 'Incorrect role' });
+    expect(duplicate).toMatchObject({ duplicate: true, opportunity: { originalUrl, structured: { roleTitles: [corrected] } } });
+  });
+
   it('recaptures only the same post and preserves corrections and relationships', async () => {
     const originalUrl = 'https://www.linkedin.com/feed/update/urn:li:activity:123/';
     const saved = (await saveOpportunity({ text: 'Original post', originalUrl })).opportunity!;

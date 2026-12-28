@@ -1,5 +1,5 @@
 export const PURPOSES = ['Advertised internship', 'Speculative outreach', 'Founder or CTO outreach', 'Recruiter outreach',
-  'Referral request', 'Follow-up', 'Recruiter reply'] as const;
+  'Referral request', 'Follow-up introduction after applying', 'Follow-up', 'Recruiter reply'] as const;
 export type OutreachPurpose = typeof PURPOSES[number];
 
 export interface ComposeContext {
@@ -13,6 +13,9 @@ export interface ComposeContext {
   startupId?: string;
   opportunityId?: string;
   advertised?: boolean;
+  applicationConfirmed?: boolean;
+  applicationPlatform?: string;
+  vacancyEvidence?: string;
   purpose?: OutreachPurpose;
   subject?: string;
   replyId?: string;
@@ -74,6 +77,7 @@ export function templateDraft(draft: OutreachDraft) {
   const role = draft.role || 'a technical internship';
   const advertised = draft.advertised && draft.purpose === 'Advertised internship';
   const followUp = draft.purpose === 'Follow-up' || draft.purpose === 'Recruiter reply';
+  const appliedIntroduction = draft.applicationConfirmed === true && draft.purpose === 'Follow-up introduction after applying';
   const signalOpener = draft.linkedinSignalCategory === 'Product launch'
     ? `I was interested in ${place}'s recent product launch and would welcome an opportunity to contribute to the technical work behind it.`
     : draft.linkedinSignalCategory === 'Funding announcement'
@@ -81,12 +85,13 @@ export function templateDraft(draft: OutreachDraft) {
       : draft.linkedinSignalCategory === 'Engineering or technical discussion'
         ? `I enjoyed learning about ${place}'s recent engineering discussion and would like to explore whether I could contribute through a technical internship.`
         : `I am interested in learning whether ${place} considers technical interns for Summer 2027.`;
-  const opener = followUp ? 'Thanks for considering my note. [Add your response or follow-up here.]'
+  const opener = appliedIntroduction ? `I applied for ${role} at ${place} through ${draft.applicationPlatform || 'the listed application channel'} and wanted to introduce myself.`
+    : followUp ? 'Thanks for considering my note. [Add your response or follow-up here.]'
     : draft.purpose === 'Referral request' ? `Would you be comfortable pointing me to the right person for technical internship opportunities at ${place}?`
       : advertised ? `I’m a computer science student and would like to apply for ${role} at ${place}.`
         : draft.linkedinPostText ? signalOpener : `I’m a computer science student interested in technical internship opportunities at ${place} for Summer 2027.`;
   return {
-    subject: draft.subject || (followUp ? 'Following up on internship outreach' : advertised ? `Application for ${role}` : 'Summer 2027 technical internship inquiry'),
+    subject: draft.subject || (appliedIntroduction ? `Introduction after applying for ${role}` : followUp ? 'Following up on internship outreach' : advertised ? `Application for ${role}` : 'Summer 2027 technical internship inquiry'),
     body: `${greeting}\n\n${opener}\n\n[Add one relevant project and what you could contribute.]\n\nThank you for your time,\n[Your name]`,
   };
 }

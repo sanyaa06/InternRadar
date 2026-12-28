@@ -7,12 +7,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.routers.intelligence import router, service
 from app.routers import discovery
-from app.routers import contacts, gmail
+from app.routers import contacts, gmail, investigations
 
 
 @asynccontextmanager
 async def lifespan(app):
     discovery.store.initialize()
+    investigations.investigation().recover()
     gmail.protect_logs()
     tasks = [asyncio.create_task(discovery.scheduler()), asyncio.create_task(gmail.scheduler())]
     try:
@@ -36,6 +37,7 @@ app.include_router(router)
 app.include_router(discovery.router)
 app.include_router(discovery.settings_router)
 app.include_router(contacts.router)
+app.include_router(investigations.router)
 app.include_router(gmail.router)
 app.include_router(gmail.callback)
 

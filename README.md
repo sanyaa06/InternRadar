@@ -77,6 +77,8 @@ The application repository is the future correspondence integration boundary. Th
 
 ## Startup Radar
 
+Click the extension icon for **Quick Capture**. **Expand assistant** opens the side panel on the current website, and **Open full workspace** opens a Chrome extension tab for Today, Discover, Saved, Tracker, Inbox, Watchlist, Contacts, My profile, and Settings. All three interfaces use the same local records. Company details have separate Overview, Research, Contacts, and Outreach tabs. Research and email generation still require an explicit action.
+
 Start the backend and open **Discover**. Choose channels and a scan mode, optionally enter a query such as `Bengaluru document automation startups`, and choose **Run discovery scan**.
 
 - **Search** runs targeted lexical searches over the live [AI Post India company catalog](https://aipost.in/developers/). Results can match part of the technical query and an explicit city must match a sourced city. This is catalog search with a defined corpus.
@@ -105,6 +107,18 @@ INTERNRADAR_RUN_LIVE_DISCOVERY=1 backend/.venv/bin/python -m pytest backend/test
 ```
 
 Open `/docs` on the local backend for the discovery API. Phase 4B adds scan options to `POST /api/v1/discovery/scan`, search availability and local budget status at `GET /api/v1/discovery/search/status`, query history at `GET /api/v1/discovery/queries`, and preview and batch routes under `/api/v1/discovery/companies/import`.
+
+### Wellfound, YC, and careers-page capture
+
+On an individual Wellfound listing, enter the company name in Radar and choose **Research opportunity** or **Just save for later**. The role and official website are optional. The original URL is saved locally before research starts. Duplicate checks use the Wellfound listing ID.
+
+The investigation runs on the local backend and can resume from the listing after the side panel closes. Full research allows up to six Tavily credits. Lightweight mode allows up to two. The standard workflow uses zero AI requests and searches independent sources. Use **Company research and optional AI** or **Prepare supplementary outreach** for separately initiated generation. Confirm a submitted application in Tracker before using a post-application introduction.
+
+Use **Manual capture / bookmark** from the side panel while viewing an individual Wellfound job, YC company profile, YC job, or company careers page. InternRadar recognizes the source and page type from the active URL, then asks you to review and enter the facts you are permitted to retain. Capture uses no AI requests or Tavily credits.
+
+Wellfound and YC capture deliberately does not read page DOM, call hidden APIs, automate an account, crawl directories, or submit applications. Their current terms restrict scraping and automated data extraction, so the extension stores the source URL and user-entered facts only. A saved company is resolved into the existing company library; a job or hiring signal is also saved as an opportunity. Full-time roles remain full-time signals and are never presented as internship openings. YC batch is stored as source evidence and is not treated as a funding stage.
+
+Only select **I confirmed that I submitted an application** after completing the platform application yourself. The composer offers **Follow-up introduction after applying** as a separate purpose; its template is the only new capture workflow that claims a prior application. Sending remains manual.
 
 ### Technical fit and explicit company research
 

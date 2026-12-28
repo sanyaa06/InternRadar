@@ -124,6 +124,17 @@ def test_api_preferences_manual_import_watchlist_and_dismissal(store):
         })
         assert response.status_code == 201
         company_id = response.json()["id"]
+        second = client.post("/api/v1/discovery/companies/import", json={
+            "name": " cedar ", "source_url": "https://directory.example/cedar", "excerpt": "Cedar is listed in this directory.",
+            "website": "https://cedar.example", "founder": "A. Founder",
+        })
+        assert second.status_code == 201
+        assert second.json()["id"] == company_id
+        assert second.json()["created"] is False
+        assert second.json()["founder"] == "A. Founder"
+        assert second.json()["domain"] == "cedar.example"
+        sources = client.get(f"/api/v1/discovery/companies/{company_id}").json()["evidence"]
+        assert {item["url"] for item in sources} >= {"https://news.example/company", "https://directory.example/cedar"}
         base = f"/api/v1/discovery/companies/{company_id}"
         assert client.post(base + "/watchlist", json={"enabled": True}).json()["watchlist"]
         assert client.get("/api/v1/discovery/companies?watchlist=true&location=Pune").json()["total"] == 1

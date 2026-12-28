@@ -56,7 +56,7 @@ def company_or_404(company_id):
     return discovery.company_details(company_id)
 
 
-async def discover_people(run, company, payload, repository):
+async def discover_people(run, company, payload, repository, grounding=None):
     store = repository.store
     try:
         reports = [report.model_dump() for report in ResearchService(store).reports(company["id"])
@@ -81,7 +81,7 @@ async def discover_people(run, company, payload, repository):
             search_cap = CONTACT_EXTENDED_LIMIT if payload.extended else CONTACT_EMAIL_LIMIT if payload.email_only else CONTACT_LIMIT
             run["progress"] = "Searching for public leadership, HR and recruitment sources" if search_purpose == "contacts" else "Searching for published recruitment email addresses"
             repository.save_run(run)
-            bundle = await collect_grounding(store, company, search_purpose, search_cap)
+            bundle = await (grounding() if grounding else collect_grounding(store, company, search_purpose, search_cap))
             website = bundle["website"]
             run["grounding"] = {key: value for key, value in bundle.items() if key not in {"hits", "warnings"}}
             run["cache_hits"] += bundle["cache_hits"]
@@ -226,6 +226,20 @@ async def analyze_people(run, contacts, company, profile, selected, repository, 
         run["progress"] = run["status"].capitalize()
         run["completed"] = now().isoformat()
         repository.save_run(run)
+
+
+@router.get("/contacts/library")
+def contact_library(company: str = "", role: str = "", offset: int = 0):
+    company_term, role_term = company[:120].strip().casefold(), role[:120].strip().casefold()
+    offset = max(0, offset)
+    with discovery.store.connect() as db:
+        rows = db.execute("""SELECT c.id AS company_id,c.name AS company,'person' AS kind,p.data
+            FROM professional_contacts p JOIN companies c ON p.company=c.id WHERE p.deleted=0
+            UNION ALL SELECT c.id,c.name,'channel',p.data FROM company_contact_channels p JOIN companies c ON p.company=c.id
+            ORDER BY company COLLATE NOCASE""").fetchall()
+    rows = [{**dict(row), "data": json.loads(row["data"])} for row in rows if company_term in row["company"].casefold()]
+    rows = [row for row in rows if role_term in str(row["data"].get("title") or row["data"].get("kind") or "").casefold()]
+    return {"items": rows[offset:offset + 30], "total": len(rows)}
 
 
 @router.get("/companies/{company_id}/contacts")

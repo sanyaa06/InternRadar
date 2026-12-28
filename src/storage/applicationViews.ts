@@ -9,15 +9,17 @@ export function fromOpportunity(opportunity: Opportunity, roleId?: string): Appl
   const methods = fields.applicationMethods.map(value);
   const deadline = value(fields.applicationDeadline);
   return {
-    ...blankApplication(), opportunityId: opportunity.id, roleId, source: opportunity.sourcePageUrl || opportunity.originalUrl ? 'LinkedIn' : 'Other',
-    company: value(fields.hiringCompanyName) ?? '',
-    role: fields.roleTitles.find(role => role.id === roleId)?.title ?? '',
+    ...blankApplication(), opportunityId: opportunity.id, roleId, startupId: opportunity.startupId,
+    source: opportunity.source === 'Wellfound' || opportunity.source === 'Y Combinator' || opportunity.source === 'Company careers'
+      ? opportunity.source : opportunity.sourcePageUrl || opportunity.originalUrl ? 'LinkedIn' : 'Other',
+    company: value(fields.hiringCompanyName) ?? opportunity.companyName ?? '',
+    role: fields.roleTitles.find(role => role.id === roleId)?.title ?? opportunity.sourceRole ?? '',
     category: opportunity.category === 'Internship opening' ? 'Internship' : opportunity.category === 'Job opening' ? 'Job' : 'Other',
     companyType: value(fields.companyType), location: value(fields.location), workMode: value(fields.workMode),
     compensation: formatStipend(fields.stipend), originalUrl: opportunity.originalUrl,
-    applicationUrl: value(fields.applicationUrls[0]),
+    applicationUrl: value(fields.applicationUrls[0]) ?? (opportunity.source === 'Wellfound' ? opportunity.originalUrl : undefined),
     emails: fields.applicationEmails.flatMap(field => value(field) ?? []),
-    companyWebsite: fields.classifiedLinks?.find(link => link.kind === 'company')?.url,
+    companyWebsite: opportunity.companyWebsite ?? fields.classifiedLinks?.find(link => link.kind === 'company')?.url,
     method: APPLICATION_METHODS.find(method => methods.includes(method)) ??
       (fields.applicationEmails.length ? 'Email' : methods.some(method => /comment/i.test(method ?? '')) ? 'Comment' : undefined),
     contacts: opportunity.authorName || opportunity.authorProfileUrl
