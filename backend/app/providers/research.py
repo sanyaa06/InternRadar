@@ -13,10 +13,13 @@ logger = logging.getLogger(__name__)
 
 
 class ResearchProviderError(Exception):
-    def __init__(self, code, message, cooldown=0):
+    def __init__(self, code, message, cooldown=0, *, http_status=None, tokens=None, finish_reason=None):
         super().__init__(message)
         self.code = code
         self.cooldown = cooldown
+        self.http_status = http_status
+        self.tokens = tokens or {}
+        self.finish_reason = finish_reason
 
 
 @dataclass(frozen=True)
@@ -63,8 +66,26 @@ async def bounded_body(response, limit):
     return data
 
 
+def reported_usage(body, provider):
+    if not isinstance(body, dict):
+        return {}
+    usage = body.get("usage" if provider == "groq" else "usageMetadata")
+    if not isinstance(usage, dict):
+        return {}
+    if provider == "groq":
+        details = usage.get("completion_tokens_details")
+        raw = {"input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
+               "reasoning": details.get("reasoning_tokens") if isinstance(details, dict) else None,
+               "total": usage.get("total_tokens")}
+    else:
+        raw = {"input": usage.get("promptTokenCount"), "output": usage.get("candidatesTokenCount"),
+               "reasoning": usage.get("thoughtsTokenCount"), "total": usage.get("totalTokenCount")}
+    return {key: value for key, value in raw.items() if type(value) is int and value >= 0}
+
+
 async def rejected_request(response, provider):
     # Inspect error fields for classification only. Bodies can contain failed generation or echoed input.
+    body = None
     try:
         body = json.loads(await bounded_body(response, 32_000))
         error = body.get("error") or {}
@@ -84,10 +105,17 @@ async def rejected_request(response, provider):
                      "invalid_json_schema", "invalid_request_error", "invalid_value", "unsupported_value"}
     safe_code = code if isinstance(code, str) and code in allowed_codes else "unclassified"
     logger.warning("Research provider=%s HTTP=%d code=%s: %s", provider, response.status_code, safe_code, detail)
-    return ResearchProviderError(kind, f"{detail} ({safe_code})" if safe_code != "unclassified" else detail)
+    return ResearchProviderError(kind, f"{detail} ({safe_code})" if safe_code != "unclassified" else detail, http_status=response.status_code,
+                                 tokens=reported_usage(body, provider))
 
 
-async def generate(endpoint, prompt, transport=None, *, schema=WIRE_SCHEMA):
+class GenerationUsage(dict):
+    def __init__(self, values, finish_reason):
+        super().__init__(values)
+        self.finish_reason = finish_reason
+
+
+async def generate(endpoint, prompt, transport=None, *, schema=WIRE_SCHEMA, max_output=MAX_OUTPUT, groq_json_mode=False):
     """One HTTP attempt, with no tools, retries, redirects or service-tier escalation."""
     if not endpoint.enabled:
         raise ResearchProviderError("configuration", "Provider requires a model, API key, and free-only confirmation.")
@@ -95,59 +123,68 @@ async def generate(endpoint, prompt, transport=None, *, schema=WIRE_SCHEMA):
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {"Authorization": f"Bearer {endpoint.key}"}
         payload = {"model": endpoint.model, "messages": [{"role": "user", "content": prompt}],
-                   "max_completion_tokens": MAX_OUTPUT, "temperature": 0, "service_tier": "on_demand",
+                   "max_completion_tokens": max_output, "temperature": 0, "service_tier": "on_demand",
                    "response_format": {"type": "json_schema", "json_schema": {
                        "name": "internradar_response", "strict": True, "schema": schema}}}
+        if groq_json_mode:
+            payload["response_format"] = {"type": "json_object"}
         if endpoint.model in GPT_OSS_MODELS:
             payload["reasoning_effort"] = "low"
+            payload["include_reasoning"] = False
     else:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", endpoint.model):
             raise ResearchProviderError("model", "Use a Gemini API model ID without a path.")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{endpoint.model}:generateContent"
         headers = {"x-goog-api-key": endpoint.key}
         payload = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {
-            "maxOutputTokens": MAX_OUTPUT, "temperature": 0,
+            "maxOutputTokens": max_output, "temperature": 0,
             "responseMimeType": "application/json", "responseJsonSchema": schema}}
+    tokens, finish, http_status = {}, None, None
     try:
         async with asyncio.timeout(25):
             async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False, transport=transport) as client:
                 async with client.stream("POST", url, headers=headers, json=payload) as response:
+                    http_status = response.status_code
                     if response.status_code == 429:
                         retry = response.headers.get("Retry-After", "")
                         cooldown = min(86400, max(60, int(retry))) if retry.isdecimal() and len(retry) < 8 else 60
                         logger.warning("Research provider=%s HTTP=429: rate limit exceeded", endpoint.name)
-                        raise ResearchProviderError("rate_limited", "Provider rate limit reached. Wait for the cooldown.", cooldown)
+                        raise ResearchProviderError("rate_limited", "Provider rate limit reached. Wait for the cooldown.", cooldown, http_status=429)
                     if response.status_code in {401, 403}:
                         logger.warning("Research provider=%s HTTP=%d: authentication or access denied", endpoint.name, response.status_code)
-                        raise ResearchProviderError("authentication", "Provider rejected the key or project permissions.")
+                        raise ResearchProviderError("authentication", "Provider rejected the key or project permissions.", http_status=response.status_code)
                     if response.status_code in {400, 404, 422}:
                         raise await rejected_request(response, endpoint.name)
                     if response.status_code != 200:
-                        raise ResearchProviderError("unavailable", f"Provider returned HTTP {response.status_code}.")
+                        raise ResearchProviderError("unavailable", f"Provider returned HTTP {response.status_code}.", http_status=response.status_code)
                     data = await bounded_body(response, 100_000)
         body = json.loads(data)
+        tokens = reported_usage(body, endpoint.name)
         if endpoint.name == "groq":
-            usage = body.get("usage") or {}
-            choice = body["choices"][0]
-            if choice.get("finish_reason") == "length":
-                raise ResearchProviderError("invalid", "Groq reached the completion token limit before finishing structured output.")
-            result = choice["message"]["content"]
-            raw_usage = {"input": usage.get("prompt_tokens"), "output": usage.get("completion_tokens"),
-                         "reasoning": (usage.get("completion_tokens_details") or {}).get("reasoning_tokens"),
-                         "total": usage.get("total_tokens")}
+            choice = (body.get("choices") or [{}])[0]
+            finish = choice.get("finish_reason")
+            result = choice.get("message", {}).get("content")
         else:
-            usage = body.get("usageMetadata") or {}
-            parts = body["candidates"][0]["content"]["parts"]
+            candidate = (body.get("candidates") or [{}])[0]
+            finish = candidate.get("finishReason")
+            parts = (candidate.get("content") or {}).get("parts", [])
             result = "".join(part.get("text", "") for part in parts if not part.get("thought"))
-            raw_usage = {"input": usage.get("promptTokenCount"), "output": usage.get("candidatesTokenCount"),
-                         "reasoning": usage.get("thoughtsTokenCount"), "total": usage.get("totalTokenCount")}
-        tokens = {key: value for key, value in raw_usage.items() if type(value) is int and value >= 0}
+        finish = finish if finish in {None, "STOP", "MAX_TOKENS", "SAFETY", "RECITATION", "stop", "length", "content_filter"} else "other"
+        if finish in {"MAX_TOKENS", "length"}:
+            raise ResearchProviderError("truncated", "Provider reached its output token limit.", http_status=200,
+                                        tokens=tokens, finish_reason=finish)
+        if endpoint.name == "gemini" and finish not in {None, "STOP"}:
+            raise ResearchProviderError("blocked_output", "Gemini stopped without a usable answer.", http_status=200, tokens=tokens, finish_reason=finish)
+        if endpoint.name == "groq" and finish not in {None, "stop"}:
+            raise ResearchProviderError("blocked_output", "Groq stopped without a usable answer.", http_status=200,
+                                        tokens=tokens, finish_reason=finish)
         if not isinstance(result, str) or not result.strip():
-            raise ResearchProviderError("invalid", "Provider returned no structured text.")
-        return result, tokens
+            raise ResearchProviderError("empty_response", "Provider returned no structured text.", http_status=200, tokens=tokens, finish_reason=finish)
+        return result, GenerationUsage(tokens, finish)
     except (TimeoutError, httpx.TimeoutException):
         raise ResearchProviderError("timeout", "Research provider timed out.") from None
     except httpx.HTTPError:
         raise ResearchProviderError("network", "Could not reach the research provider.") from None
     except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-        raise ResearchProviderError("invalid", "Provider returned an invalid structured response.") from None
+        raise ResearchProviderError("invalid", "Provider returned an invalid structured response.",
+                                    http_status=http_status, tokens=tokens, finish_reason=finish if isinstance(finish, str) else None) from None

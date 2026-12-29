@@ -226,3 +226,55 @@ GMAIL_EMAIL_AI_ALLOWED=0
 ```
 
 Set `GMAIL_EMAIL_AI_ALLOWED=1` only after verifying that the selected AI provider does not train on or retain email data. Incoming Gmail content is never sent to AI automatically. The Gmail cache and refresh credential remain protected in the local SQLite database and macOS Keychain respectively.
+
+## Daily Radar discovery agent
+
+Daily Radar uses the existing SQLite company library, source adapters, scheduling, history and provider accounting. Its LangGraph workflow plans searches and optionally scores a bounded pool. Companies and factual claims require independent source evidence. Generated company names, unsupported facts and candidate IDs outside the verified pool cannot create recommendations. See the [discovery source audit](docs/discovery-source-audit.md) for permissions and coverage.
+
+- **Eco** uses deterministic retrieval and local ranking with zero external AI.
+- **AI Discovery (Gemini + Groq)** uses Gemini for exploration planning and Groq for batch evaluation. The saved API mode remains “smart”. Each provider gets at most one attempt per run. You can reverse the provider roles in advanced settings. Each stage falls back independently.
+- **Deep** is a one-off run. It can retrieve additional targeted evidence within the same daily limits and verify up to two credible leads on permitted official sites. The scheduler can select Eco or Smart.
+
+```mermaid
+flowchart TD
+    Start([Start]) --> Init[Initialize mode, consent and limits]
+    Init --> Cache[Check library coverage]
+    Cache --> Plan[Optional AI plan or local terms]
+    Plan -->|Smart has enough cached candidates| Verify[Verify identity and bounded official leads]
+    Plan -->|Retrieve| Retrieve[Retrieve, normalize and persist source evidence]
+    Retrieve --> Verify
+    Verify --> Rank[Filter, deduplicate and rank locally]
+    Rank -->|Thin pool, unused query and budget| Retrieve
+    Rank -->|AI mode and eligible pool| Evaluate[Batch relevance evaluation]
+    Rank -->|Eco or no pool| Save[Validate and persist daily shortlist]
+    Evaluate --> Save
+    Save --> Finish([End])
+```
+
+The **Schedule, budgets and AI consent** section shows the exact discovery excerpt for approval and revocation. The excerpt is built from career fields and excludes dedicated contact fields, correspondence, application notes and resumes. A changed excerpt requires reapproval. The excerpt is approved independently for Gemini and Groq. Legacy Gemini approval does not enable Groq. Use free-only projects and review the excerpt and provider roles before sharing it. The search planner's output is validated as plain-text search terms and cannot authorize new sources or raise any limit. Candidate assessments contribute a small relevance adjustment after deterministic location, category, dismissal and history filters.
+
+Scheduled discovery uses up to three Tavily credits per day. Explicit manual discovery uses the remaining global allowance, up to the maximum displayed for each run. The shared provider ledger enforces the global daily and monthly limits and cooldowns. Refresh recommendations uses the saved library and retains the existing shortlist if there are no additional eligible companies. Scheduled discovery has two AI attempts per day. Manual discovery has four additional attempts per day. The configurable combined ceiling defaults to six attempts and 15,000 tokens. Each run permits one attempt per provider and two attempts total. Before manual discovery, Radar shows the maximum available attempts and token reservation. A terminal response with a confirmed provider total releases unused Radar tokens, including when local validation rejects the result. Outcomes without a confirmed total keep their reservations. The shared provider ledger continues to enforce its own quotas and cooldowns. Detailed research and contribution reports remain separately initiated and budgeted.
+
+Each run has a stable local thread ID. LangGraph checkpoints sit alongside the discovery database in a `.radar-checkpoints.sqlite3` file. Completed graph checkpoints expire after 30 days during later graph execution. The company library, shortlist, diagnostics and accounting are stored independently of the checkpoints. Closing Chrome views leaves backend work running. After a backend restart the existing scheduler resumes an unfinished checkpoint. An external stage with an uncertain outcome is skipped on recovery. Pause is cooperative at the next graph boundary and saves available results. Resume continues that thread.
+
+Schedules use the selected timezone and can catch up once when the local backend returns. The Mac and backend must be running to perform discovery. The time of the first scheduled run depends on the backend polling interval.
+
+Install pinned dependencies with the backend requirements file. Set `DAILY_RADAR_ENGINE=legacy` and restart FastAPI to route new runs through the deterministic workflow. Existing company data and shortlist history remain available. Graph initialization errors fall back to the deterministic or stored-evidence workflow, depending on whether work has started. External tracing is disabled. Direct official verification is intentionally limited and leaves unresolved leads in diagnostics.
+
+The mock comparison uses the same company evidence for Eco and Smart. It exercises planning, verification, rank adjustment, bounded retry and restart without reaching live providers. It does not measure a real-world quality lift.
+
+### Gemini discovery and independent evidence
+
+Radar uses structured text generation for themes and relevance. Groq GPT-OSS uses closed, required-field JSON Schema. Other Groq models use JSON mode with local validation. See [Groq Structured Outputs](https://console.groq.com/docs/structured-outputs). Google Search grounding is disabled for this persistent workflow. Google documents model-specific availability and pricing, project quotas, citation display and restrictions on storing or programmatically collecting Grounded Results for databases. No grounded results are ingested. See [Google Search grounding](https://ai.google.dev/gemini-api/docs/google-search), [structured outputs](https://ai.google.dev/gemini-api/docs/structured-output), [pricing](https://ai.google.dev/gemini-api/docs/pricing), [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits) and [terms](https://ai.google.dev/gemini-api/terms).
+
+Tavily and allowed direct sources establish the evidence. Radar can use Tavily with AI Post catalog search disabled. It aims for ten recommendations and may inspect a broader pool before selecting them. Location, work arrangement, partial technical overlap, category and activity inform ranking. Availability of internships and remote work can stay unknown. Strict location, work arrangement and startup category filters are opt-in. Strong, adjacent and exploratory labels influence the mix without quotas. A short shortlist reflects the evidence and selected constraints available within the run's budgets.
+
+#### Daily Radar quality and run status
+
+A library-only refresh is labeled **Local refresh** even if AI Discovery is selected. Run diagnostics report Gemini planning and evaluation outcomes separately, including bounded token counts and safe HTTP failure details when available. The UI distinguishes dual-provider completion, planning-only assistance, evaluation-only assistance, partial evaluation, and Eco fallback. Deep Research uses the same one-attempt-per-provider limit. A valid JSON batch can retain independently valid rows. Rejected and missing evaluations use local ranking.
+
+Radar separates Show HN product leads from company recommendations until independent evidence supports an organization. Suspect directory labels stay in the library for identity review. The shortlist favors a flexible mix of early-stage and growing companies, with room for a mature company and an exploratory recommendation. Maturity, company category and relevance are displayed independently. Unknown maturity stays eligible.
+
+### Browser regression QA
+
+Run `npm run test:e2e` to build and exercise the unpacked extension in isolated Playwright Chromium. See [browser QA setup, reports, and baseline review](docs/browser-qa.md).

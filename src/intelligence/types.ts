@@ -36,6 +36,7 @@ export interface StructuredOpportunity {
   workMode: FieldEvidence;
   duration?: FieldEvidence;
   startDate?: FieldEvidence;
+  recruitmentEvent?: { name: string; format?: 'Virtual' | 'In person'; date?: string; inferredYear: boolean; evidence: string };
   applicationDeadline?: FieldEvidence;
   stipend?: StipendRange & { confidence: Confidence; evidence: string[] };
   applicationUrls: FieldEvidence[];

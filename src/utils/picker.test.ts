@@ -3,6 +3,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createPickerActivationMessage,
+  canConnectLinkedIn,
+  linkedInConnectionFailure,
   createPickerCancellationMessage,
   isLinkedInTab,
   isLinkedInPostSelectedMessage,
@@ -70,4 +72,16 @@ describe('post picker workflow contracts', () => {
     expect(isLinkedInPostSelectedMessage({ type: 'LINKEDIN_POST_SELECTED' })).toBe(true);
     expect(isPickerCancelledMessage({ type: 'LINKEDIN_POST_PICKER_CANCELLED' })).toBe(true);
   });
+});
+
+
+it('distinguishes LinkedIn branding from a supported capture page and from transport failures', () => {
+  expect(isLinkedInTab({ id: 12, url: 'https://www.linkedin.com/messaging/' })).toBe(true);
+  expect(canConnectLinkedIn('https://www.linkedin.com/messaging/')).toBe(false);
+  expect(canConnectLinkedIn('https://linkedin.com/feed')).toBe(true);
+  expect(canConnectLinkedIn('https://www.linkedin.com/posts/example')).toBe(true);
+  expect(canConnectLinkedIn('https://fake.linkedin.com/feed/')).toBe(false);
+  expect(linkedInConnectionFailure(new Error('Could not establish connection. Receiving end does not exist.'))).toBe('no-response');
+  expect(linkedInConnectionFailure(new Error('Extension context invalidated.'))).toBe('reload');
+  expect(linkedInConnectionFailure(new Error('Cannot access contents of the page'))).toBe('access');
 });

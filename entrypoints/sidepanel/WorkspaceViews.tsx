@@ -68,6 +68,7 @@ export function Today({ opportunities, records, onNavigate, pendingCapture }: {
     void gmailMessages('action', 3).then(value => { if (active) setMail(value.items); }).catch(() => { if (active) setMail([]); });
     return () => { active = false; };
   }, []);
+  const followUpsDue = records.filter(record => applicationIndicators(record).followUpDue).length;
   const attention = records.flatMap(record => {
     const status = applicationIndicators(record);
     return status.followUpDue || status.upcomingDeadline || status.deadlineOverdue || status.assessment || status.interview
@@ -84,7 +85,7 @@ export function Today({ opportunities, records, onNavigate, pendingCapture }: {
     </li>)}</ul> : <EmptyState>{error ?? (items ? empty : 'Loading companies…')}</EmptyState>;
   return <div className="today-grid">
     <section>
-      <SectionHeader title="Requires attention"><button className="text-button" onClick={() => onNavigate({ page: 'Tracker' })}>Open Tracker</button></SectionHeader>
+      <SectionHeader title={followUpsDue ? `Follow-ups due · ${followUpsDue}` : "Requires attention"}><button className="text-button" onClick={() => onNavigate({ page: 'Tracker' })}>Open Tracker</button></SectionHeader>
       {attention.length ? <ul className="compact-list">{attention.map(({ record, label }) => <li key={record.id}>
         <button className="compact-row" onClick={() => onNavigate({ page: 'Tracker', application: record.id })}>
           <span className="row-summary"><strong>{record.company || record.role || 'Application'}</strong><span>{label} · {record.role}</span></span>
@@ -102,7 +103,7 @@ export function Today({ opportunities, records, onNavigate, pendingCapture }: {
       {companyList(recent?.data?.items, 'No companies discovered yet.', recent?.error)}
     </section>
     <section>
-      <SectionHeader title="Watchlist"><button className="text-button" onClick={() => onNavigate({ page: 'Watchlist' })}>View all</button></SectionHeader>
+      <SectionHeader title="Watchlist activity"><button className="text-button" onClick={() => onNavigate({ page: 'Watchlist' })}>View all</button></SectionHeader>
       {companyList(watchlist?.data?.items, 'No companies on your watchlist.', watchlist?.error)}
     </section>
     <section>

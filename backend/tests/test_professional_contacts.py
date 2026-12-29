@@ -263,3 +263,29 @@ def test_company_size_aware_ranking():
     unknown = rank_contact(recruiter, {"name": "Example Systems", "size": None})
     assert tiny["score"] > rank_contact(recruiter, {"name": "Example Systems", "size": 8})["score"]
     assert larger["score"] >= unknown["score"]
+
+
+def test_captured_author_is_a_local_lead_and_exact_profile_conflicts_remain_distinct(setup):
+    store, company, repository = setup
+    endpoint = "/api/v1/discovery/companies/import"
+    permalink = "https://www.linkedin.com/feed/update/urn:li:activity:123/"
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post(endpoint, json={"name": "Example Systems", "source_url": permalink,
+            "excerpt": "Example Systems is hiring backend engineers.",
+            "captured_author": {"name": "Sample Author Sample Author"}})
+        assert response.status_code == 201
+        assert response.json()["id"] == company
+    leads = repository.list(company_row(store, company))["contacts"]
+    lead = next(item for item in leads if item["name"] == "Sample Author")
+    assert lead["origin"] == "Captured hiring-post author"
+    assert lead["role_status"] == "Unconfirmed"
+    assert lead["evidence"][0]["url"] == permalink
+    assert lead["profiles"] == [] and lead["emails"] == []
+
+    people = [
+        person("Alex Rivera", "Engineer", "Alex Rivera is an engineer.", "https://example.com/one",
+               profiles=("https://www.linkedin.com/in/example-first",)),
+        person("Alex Rivera", "Engineer", "Alex Rivera is an engineer.", "https://example.com/two",
+               profiles=("https://www.linkedin.com/in/example-second",)),
+    ]
+    assert repository.persist(company, people, []) == 2

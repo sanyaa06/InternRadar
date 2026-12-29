@@ -115,7 +115,11 @@ export function buildManualCaptureDraft(url: string): SourceCaptureDraft {
   };
 }
 
-export function radarCapture(url: string) {
+export function radarCapture(url: string, extensionUrl?: string) {
+  if (extensionUrl && /^chrome-extension:\/\//.test(extensionUrl) &&
+      url.startsWith(extensionUrl.endsWith('/') ? extensionUrl : extensionUrl + '/')) {
+    return { kind: 'workspace', title: 'InternRadar workspace' } as const;
+  }
   const adapter = recognizeSource(url);
   const page = adapter.pageType(url);
   if (isLinkedInTab({ id: 1, url })) return { kind: 'linkedin', title: 'Capture post' } as const;

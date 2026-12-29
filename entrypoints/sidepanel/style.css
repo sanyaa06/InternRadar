@@ -4,6 +4,25 @@
 @tailwind components;
 @tailwind utilities;
 
+.career-page { max-width: 760px; margin-inline: auto; }
+.career-page h2 { color: var(--primary); }
+.career-page .career-section { border-bottom: 1px solid var(--border); padding-block: 8px; }
+.career-page .career-section .section-heading { margin-block: 0; }
+.career-page form > details { margin-block: 8px; }
+.career-page label { display: block; margin-block: 6px; }
+.career-page input:not([type="checkbox"]):not([hidden]), .career-page select, .career-page textarea {
+  display: block; width: 100%; min-width: 0; padding: 7px 8px; margin-top: 4px; border: 1px solid var(--border); border-radius: 6px;
+}
+.career-page fieldset { min-width: 0; margin-block: 8px; }
+.career-choices, .career-skills { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.career-skills { list-style: none; padding: 0; }
+.career-skills li { background: var(--accent-soft); border-radius: 6px; padding: 2px 8px; }
+.career-page dl { display: grid; gap: 6px; }
+.career-page dl div { display: grid; grid-template-columns: minmax(100px, 1fr) 2fr; gap: 8px; }
+.career-page dd { margin: 0; }
+.career-invitation { background: var(--accent-soft); padding: 12px 16px; border-radius: 8px; }
+.career-invitation .secondary-button { width: auto; padding-inline: 12px; }
+
 /* Shared extension chrome */
 [hidden] { display: none !important; }
 .app-shell { overflow: hidden; }
@@ -297,3 +316,13 @@ blockquote { border-left: 2px solid var(--border-strong); padding-left: 9px; }
   text-underline-offset: 2px;
 }
 .inline-action:hover { background: var(--surface-hover); }
+
+.radar-company-recommendations, .radar-product-leads { margin-top: 18px; }
+.radar-product-leads { padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.radar-company-recommendations > h3, .radar-product-leads > h3 { margin: 0 0 8px; }
+
+.saved-opportunity-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-block: 0 14px; }
+.saved-company-tools { margin-top: 16px; padding: 12px; background: #fff; border: 1px solid var(--border); border-radius: 8px; }
+.radar-settings { margin-block: 12px; }
+.today-grid > section { min-width: 0; }
+.today-grid .compact-row { padding-block: 8px; }

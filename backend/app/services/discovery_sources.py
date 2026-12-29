@@ -15,6 +15,7 @@ API = "https://hacker-news.firebaseio.com/v0"
 SOURCES = (
     {"id": "aipost-search", "name": "AI Post India · targeted catalog search", "url": "https://aipost.in/developers/", "type": "search", "enabled": True},
     {"id": "aipost-funding", "name": "AI Post India · funding RSS", "url": "https://aipost.in/feed/funding.xml", "type": "event", "enabled": True},
+    {"id": "aipost-grants", "name": "AI Post India · grants RSS", "url": "https://aipost.in/feed/grants.xml", "type": "event", "enabled": False},
     {"id": "aipost-directory", "name": "AI Post India · company directory", "url": "https://aipost.in/companies/", "type": "directory", "enabled": True},
     {"id": "show-hn", "name": "Show HN", "url": "https://news.ycombinator.com/show", "type": "documented-api", "enabled": True},
     {"id": "tavily", "name": "Tavily web search", "url": "https://tavily.com/", "type": "documented-api", "enabled": False},
@@ -73,6 +74,9 @@ class FetchLimits:
 class SourceAdapter(Protocol):
     id: str
     source_type: str
+    access_policy: str
+    cache_hours: int | None
+    request_limit: str
 
     async def scan(self) -> tuple[list[Candidate], int]: ...
 
@@ -80,6 +84,9 @@ class SourceAdapter(Protocol):
 class ShowHN:
     id = "show-hn"
     source_type = "documented-api"
+    access_policy = "Public Firebase API for published Show HN stories"
+    cache_hours = None  # Uses the configured shared discovery cache lifetime.
+    request_limit = "Bounded per scan with a two-minute source cooldown"
 
     def __init__(self, limits: FetchLimits, transport=None):
         self.limits = limits

@@ -9,7 +9,7 @@ import type {
 
 import { classifyLinks, refineFields } from './quality';
 
-export const EXTRACTION_VERSION = 'phase2c-v1';
+export const EXTRACTION_VERSION = 'phase2c-v3';
 
 function evidence(text: string, pattern: RegExp): string[] {
   const match = text.match(pattern);
@@ -33,6 +33,25 @@ export function preprocessText(text: string): string {
 }
 
 export function extractHiringCompany(text: string, draft: OpportunityDraft): FieldEvidence | undefined {
+  // Treat sentence punctuation as a terminator. Dotted identifiers, URLs and email
+  // addresses such as hiring.foo and hiring@example.com are still excluded.
+  const explicit = [...text.matchAll(/(?:^|(?<=[.!?][ \t]))[•*🚀 \t]*(?:we at[ \t]+)?([\p{L}](?:[\p{L}\p{N}& ’'+-]|\.(?=[\p{L}\p{N}])|(?<=\b(?:Inc|Ltd|Corp|Co))\.){1,54}?)[ \t]+(?:is|are)[ \t]+(?:#?hiring|looking for|recruiting|expanding (?:its|our) engineering team|conducting a recruitment drive)\b(?![@/]|\.[\p{L}\p{N}_])/gimu)]
+    .filter(match => /\p{Lu}/u.test(match[1]!) && !/^(?:we|i|our|they|this|who|apply|please|join)\b/i.test(match[1]!));
+  if (!explicit.length) {
+    for (const match of text.matchAll(/^[•*🚀 \t]*(?:(?:we are|we['’]re)[ \t]+)?hiring[ \t]+at[ \t]+([\p{L}][\p{L}\p{N}& .’'+-]{1,54}?)(?=[ \t]*(?:$|[|:;!,!?]|\.(?![\p{L}\p{N}])|[ \t]+(?:for|on|in)\b))/gimu)) {
+      if (/\p{Lu}/u.test(match[1]!)) explicit.push(match);
+    }
+  }
+  if (!explicit.length && /\b(?:apply|roles?|vacancy|recruitment|hiring)\b/i.test(text)) {
+    const invitation = /^\s*Join ([A-Z][\w& .'-]{1,54}?)(?=\s+(?:as|to|for)\b|[.!|\n]|$)/m.exec(text);
+    if (invitation && !/^(?:our|the|this|a)\b/i.test(invitation[1]!)) explicit.push(invitation);
+  }
+  const names = new Map(explicit.map(match => [match[1]!.trim().toLowerCase(), match]));
+  if (names.size === 1) {
+    const match = explicit[0]!;
+    return field(match[1]!.trim(), 'high', [match[0].trim()], 'explicit-hiring-subject');
+  }
+  if (names.size > 1) return field(undefined, 'low', explicit.map(match => match[0].trim()), 'ambiguous-company-review');
   const activeHiring = /\b(?:we(?:'|’)re hiring|we are hiring|hiring (?:an?|for)|applications? (?:are )?(?:open|accepted)|(?:internships?|intern roles?|open roles?|open positions?)\s+(?:are\s+)?(?:open|available)|open (?:internship|role|position)|roles?\s*:|apply (?:now|here|at|by)|join (?:our|the) team)/i.test(text);
   if (!activeHiring) return undefined;
 
@@ -50,17 +69,10 @@ export function extractHiringCompany(text: string, draft: OpportunityDraft): Fie
   for (const match of text.matchAll(/(?:hiring\s+at|join\s+(?:our\s+)?team\s+at|organization\s*[:-]|company\s*[:-])\s*([A-Za-z][A-Za-z0-9& .'-]{1,55}?)(?=\s*(?:[|,\n]|$|\b(?:for|is|at|in)\b))/gi)) {
     add(match[1], match[0].replace(/\s+/g, ' ').trim());
   }
-  for (const match of text.matchAll(/([A-Z][A-Za-z0-9& .'-]{1,55}?)\s+(?:is\s+)?(?:looking\s+for|hiring|recruiting)(?:\s+for)?/g)) {
-    add(match[1], match[0].replace(/\s+/g, ' ').trim());
-  }
   for (const match of text.matchAll(/hiring\s+at\s+([A-Z][A-Za-z0-9& .'-]{1,55}?)(?=\s+(?:for|on|in|\.|,|$))/gi)) {
     add(match[1], match[0].replace(/\s+/g, ' ').trim());
   }
 
-  const knownNames = /\b(Google|Rupeek|WeIntern|Microsoft|Amazon|Meta|Apple|Netflix|Adobe|IBM|Infosys|TCS|Accenture|Deloitte|Flipkart|Swiggy|Razorpay|Zomato)\b/g;
-  for (const match of text.matchAll(knownNames)) {
-    add(match[1], match[0]);
-  }
 
   if (candidates.size === 1) {
     const [name, evidenceList] = candidates.entries().next().value as [string, string[]];
@@ -69,7 +81,7 @@ export function extractHiringCompany(text: string, draft: OpportunityDraft): Fie
   if (candidates.size > 1) {
     return field(undefined, 'low', ['Multiple plausible hiring companies: ' + [...candidates.keys()].join(', ')], 'ambiguous-company-review');
   }
-  if (draft.companyName?.trim()) {
+  if (draft.companyName?.trim() && !draft.linkedInAuthor) {
     return field(draft.companyName.trim(), 'medium', ['Existing captured company metadata with active recruitment evidence'], 'captured-company-metadata');
   }
   return undefined;
@@ -80,7 +92,7 @@ export function isValidAdvertisedRoleTitle(title: string): boolean {
   if (clean.length < 3 || clean.length > 90) return false;
   if (!/[A-Za-z]/.test(clean)) return false;
   if (/\b(?:it was|they brought|brought me|d them|with 2|queries|dropped to|milliseconds?|ms\b|standard)\b/i.test(clean)) return false;
-  if (/^(?:it|they|he|she|we|i|our|the)\b/i.test(clean)) return false;
+  if (/^(?:it|they|he|she|we|i|our|the|know|please|tag|share|apply|looking forward|refer)\b/i.test(clean)) return false;
   if (/\b(?:at\s+\d|according to|our|their|experience|worked|joined|brought)\b/i.test(clean)) return false;
   return /\b(?:intern|internship|developer|engineer|analyst|manager|scientist|designer|architect|researcher|trainee|associate)\b/i.test(clean);
 }
@@ -197,6 +209,27 @@ export function extractDates(text: string): { startDate?: FieldEvidence; applica
   };
 }
 
+export function extractRecruitmentEvent(text: string, publishedAt?: string): StructuredFields['recruitmentEvent'] {
+  const event = text.match(/\b(?:(virtual|in[- ]person|walk[- ]in)\s+)?((?:hiring|recruitment|virtual)\s+drive|drive)\s*(?:on\s+|[:–-]\s*)?([^\n|]{0,65})/i);
+  if (!event || (!event[1] && /^drive$/i.test(event[2]!))) return undefined;
+  const date = event[3]?.match(/\b(?:(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+)?(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*(?:\s+(\d{4}))?/i);
+  let year = date?.[4] ? Number(date[4]) : undefined;
+  const published = publishedAt ? new Date(publishedAt) : undefined;
+  if (date && !year && published && Number.isFinite(+published)) {
+    const month = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'].indexOf(date[3]!.toLowerCase());
+    const day = Number(date[2]);
+    const nearby = [published.getUTCFullYear() - 1, published.getUTCFullYear(), published.getUTCFullYear() + 1].filter(candidate => {
+      const value = new Date(Date.UTC(candidate, month, day));
+      const weekday = ['sun','mon','tue','wed','thu','fri','sat'][value.getUTCDay()];
+      return value.getUTCMonth() === month && Math.abs(+value - +published) <= 45 * 86400000 &&
+        (!date[1] || weekday === date[1].toLowerCase());
+    });
+    if (nearby.length === 1) year = nearby[0];
+  }
+  return { name: [event[1], event[2]].filter(Boolean).join(' '), format: event[1]?.toLowerCase() === 'virtual' ? 'Virtual' : event[1] ? 'In person' : undefined,
+    date: date ? date[0] + (year && !date[4] ? ` ${year}` : '') : undefined, inferredYear: !!year && !date?.[4], evidence: event[0].trim() };
+}
+
 export function extractEligibility(text: string): FieldEvidence[] {
   const matches = [...text.matchAll(/(?:eligibility|eligible|requirements?|qualifications?|must be|preferred)\s*[:-]?\s*([^\n.]{8,180})/gi)];
   return matches.slice(0, 8)
@@ -291,6 +324,7 @@ export function extractStructuredOpportunity(draft: OpportunityDraft): Structure
   const skills = extractSkills(text);
   const locationMode = extractLocationAndMode(text);
   const dates = extractDates(text);
+  const recruitmentEvent = extractRecruitmentEvent(text, draft.publishedAt);
   const application = extractApplication({ ...draft, text });
   const classification = classifyCompany(text, hiringCompanyName);
   const domains = extractTechnicalDomains(text);
@@ -308,8 +342,8 @@ export function extractStructuredOpportunity(draft: OpportunityDraft): Structure
 
   return refineFields({
     hiringCompanyName,
-    authorEmployer: draft.companyName?.trim()
-      ? field(draft.companyName.trim(), 'medium', ['Existing captured company metadata'], 'captured-company-metadata')
+    authorEmployer: draft.linkedInAuthor?.employer?.trim()
+      ? field(draft.linkedInAuthor.employer.trim(), 'medium', ['Existing captured company metadata'], 'captured-company-metadata')
       : undefined,
     companyType: classification.companyType,
     industry: classification.industry,
@@ -322,6 +356,7 @@ export function extractStructuredOpportunity(draft: OpportunityDraft): Structure
     workMode: locationMode.workMode,
     duration: extractDuration(text),
     startDate,
+    recruitmentEvent,
     applicationDeadline: deadline,
     stipend,
     applicationUrls: application.urls,

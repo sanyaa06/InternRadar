@@ -1,3 +1,5 @@
+import type { CompanyCategory } from "@/src/intelligence/companyRadar";
+
 export const OPPORTUNITY_TYPES = [
   'Internship opening',
   'Technical experience',
@@ -16,7 +18,17 @@ export interface OpportunityDraft {
   text: string;
   authorName?: string;
   authorProfileUrl?: string;
+  linkedInAuthor?: {
+    originalProfileVerified: boolean;
+    profileSource?: 'manual';
+    companyUrl?: string;
+    employer?: string;
+    headline?: string;
+    mentionedCompanies: string[];
+    repostAuthors: { name?: string; profileUrl?: string; companyUrl?: string; commentary?: string }[];
+  };
   companyName?: string;
+  companyCategoryOverride?: CompanyCategory;
   originalUrl?: string;
   sourcePageUrl?: string;
   externalLinks?: string[];
@@ -97,6 +109,7 @@ export interface StructuredFields {
   workMode: FieldEvidence;
   duration?: FieldEvidence;
   startDate?: FieldEvidence;
+  recruitmentEvent?: { name: string; format?: 'Virtual' | 'In person'; date?: string; inferredYear: boolean; evidence: string };
   applicationDeadline?: FieldEvidence;
   stipend?: StipendRange;
   applicationUrls: FieldEvidence[];

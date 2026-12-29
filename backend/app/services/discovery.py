@@ -13,8 +13,11 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.services.company_evidence import discovery_excerpt, identity_review_reason
+from app.services.company_category import company_category, maturity_evidence
+from app.services.company_evidence import discovery_excerpt, identity_review_reason, radar_identity_issue, radar_source_issue, company_entity
+from app.services.discovery_intent import location_matches, parse_intent
 from app.services.discovery_sources import Candidate, SOURCES
+from app.services.job_boards import board_evidence
 from app.services.research_profile import Profile, technical_fit
 
 WEIGHTS = {"technical": 35, "signals": 30, "stage_size": 15, "location": 10, "freshness": 10}
@@ -37,14 +40,14 @@ def now():
 
 
 class Preferences(BaseModel):
-    interests: list[str] = Field(default_factory=lambda: ["AI/ML", "backend", "full stack", "developer tools", "fintech", "SaaS", "automation"], max_length=30)
-    locations: list[str] = Field(default_factory=lambda: ["Bengaluru", "remote India"], max_length=20)
+    interests: list[str] = Field(default_factory=list, max_length=30)
+    locations: list[str] = Field(default_factory=list, max_length=20)
     stages: list[str] = Field(default_factory=lambda: ["Bootstrapped", "Pre-seed", "Seed", "Series A"], max_length=12)
     max_team_size: int = Field(50, ge=1, le=10000)
     prioritize_lesser_known: bool = True
     exclude_dismissed: bool = True
     avoid_contacted: bool = True
-    opportunities: list[str] = Field(default_factory=lambda: ["Technical internships", "Speculative engineering outreach"], max_length=20)
+    opportunities: list[str] = Field(default_factory=list, max_length=20)
     weights: dict[str, int] = Field(default_factory=lambda: dict(WEIGHTS))
     scheduled: bool = False
     interval_hours: int = Field(24, ge=1, le=168)
@@ -62,8 +65,8 @@ class Preferences(BaseModel):
     catalog_max_bytes: int = Field(4_000_000, ge=100_000, le=8_000_000)
     cache_hours: int = Field(12, ge=1, le=72)
     mode: Literal["quick", "balanced", "deep"] = "balanced"
-    channels: list[Literal["search", "event", "directory", "community"]] = Field(
-        default_factory=lambda: ["search", "event", "directory", "community"], max_length=4)
+    channels: list[Literal["search", "event", "directory", "community", "grants"]] = Field(
+        default_factory=lambda: ["search", "event", "directory", "community"], max_length=5)
 
     @model_validator(mode="after")
     def validate_options(self):
@@ -85,6 +88,8 @@ def signals(candidate: Candidate):
             yield kind, match[0], strength, opening
     if candidate.product_launch:
         yield "Public technical activity", excerpt, 30, False
+    if any(field == "grant announcement" for field, _, _ in candidate.field_evidence):
+        yield "Grant award", excerpt, 50, False
     if any(field == "funding announcement" for field, _, _ in candidate.field_evidence):
         if not re.search(SIGNALS[3][1], excerpt, re.I):
             yield "Funding announcement", excerpt, 55, False
@@ -99,8 +104,9 @@ def rank(company, evidence, signals_, preferences, profile=None, cache=None):
         days = (stamp - datetime.fromisoformat(published)).days if published else None
         signal["freshness"] = "undated" if days is None else "fresh" if 0 <= days <= 60 else "stale"
     top = sorted(signals_, key=lambda s: (s["freshness"] == "fresh", s["strength"]), reverse=True)
-    wants_internships = any("intern" in choice.casefold() for choice in preferences.opportunities)
-    wants_outreach = any("outreach" in choice.casefold() for choice in preferences.opportunities)
+    opportunities = (profile.career.opportunity_types if profile else []) or preferences.opportunities
+    wants_internships = any("intern" in choice.casefold() for choice in opportunities)
+    wants_outreach = any("intern" not in choice.casefold() for choice in opportunities)
     relevant = [
         signal for signal in top if not (wants_internships or wants_outreach)
         or (wants_internships and signal["kind"] == "Internship opening")
@@ -110,17 +116,27 @@ def rank(company, evidence, signals_, preferences, profile=None, cache=None):
     recent = max((signal["published"] for signal in fresh), default=None)
     location = " ".join(filter(None, [company.get("location"), company.get("remote")]))
     stages = {stage.casefold() for stage in ((profile.stages if profile else []) or preferences.stages)}
-    locations = (profile.locations if profile else []) or preferences.locations
+    for name, synonyms in {"early-stage": {"bootstrapped", "pre-seed", "seed"},
+                           "growth-stage": {"series a", "series b", "series c"}}.items():
+        if name in stages:
+            stages.update(synonyms)
+    selected_locations = [*profile.career.cities, *profile.career.countries] if profile else []
+    locations = selected_locations or (profile.locations if profile else []) or preferences.locations
+    remote = "remote" if profile and "Remote" in profile.career.work_modes else (profile.remote if profile else "")
+    flexible = bool(profile and profile.career.flexible_location)
     max_size = (profile.company_size if profile else None) or preferences.max_team_size
     size, stage = company.get("size"), company.get("stage")
     fit = ([int(1 <= size <= max_size)] if size is not None else []) + ([int(stage.casefold() in stages)] if stage else [])
+    places = [parse_intent(place)["mandatory"].get("location") for place in locations]
+    location_fit = any(location_matches(parsed, location) if parsed else place.casefold() in location.casefold()
+                       for place, parsed in zip(locations, places))
     components = {
         "technical": tech if description else None,
         "signals": max((s["strength"] if s["freshness"] == "fresh" else s["strength"] // 3 for s in relevant), default=0) if top else None,
         "stage_size": round(100 * sum(fit) / len(fit)) if fit else None,
-        "location": 100 * int(any(place.casefold() in location.casefold() for place in locations) or
-                              bool(profile and profile.remote and company.get("remote") and
-                                   profile.remote.casefold() in company["remote"].casefold())) if location else None,
+        "location": 100 * int(location_fit or
+                              bool(remote and company.get("remote") and remote.casefold() in company["remote"].casefold()))
+                    if location and not flexible and (locations or remote) else None,
         "freshness": max(0, 100 - (stamp - datetime.fromisoformat(recent)).days * 2) if recent else None,
     }
     reasons = ([f"Technical interests: {', '.join(matched)}"] if matched else []) + ([top[0]["kind"]] if top else [])
@@ -165,7 +181,7 @@ class DiscoveryStore:
 
     def initialize(self):
         with self.connect() as db:
-            if db.execute("PRAGMA user_version").fetchone()[0] > 6:
+            if db.execute("PRAGMA user_version").fetchone()[0] > 7:
                 raise RuntimeError("Unsupported discovery database version")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS preferences (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
@@ -215,6 +231,35 @@ class DiscoveryStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS active_contact_run ON contact_runs(company, kind) WHERE status='running';
                 CREATE INDEX IF NOT EXISTS contact_run_history ON contact_runs(company, started);
 
+                CREATE TABLE IF NOT EXISTS discovery_relationships (
+                    company TEXT NOT NULL REFERENCES companies(id), kind TEXT NOT NULL, name_key TEXT NOT NULL,
+                    source_url TEXT NOT NULL, organization TEXT NOT NULL, excerpt TEXT NOT NULL,
+                    PRIMARY KEY(company, kind, name_key, source_url));
+                CREATE TABLE IF NOT EXISTS discovery_source_settings (
+                    id TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS discovery_boards (
+                    company TEXT PRIMARY KEY REFERENCES companies(id), provider TEXT NOT NULL, board_url TEXT NOT NULL,
+                    etag TEXT, refreshed TEXT, attempted TEXT, jobs TEXT NOT NULL DEFAULT '[]',
+                    historical TEXT NOT NULL DEFAULT '[]', diagnostics TEXT NOT NULL DEFAULT '{}');
+                CREATE TABLE IF NOT EXISTS radar_agent_runs (
+                    id TEXT PRIMARY KEY, day TEXT NOT NULL, mode TEXT NOT NULL, created TEXT NOT NULL,
+                    status TEXT NOT NULL, cancelled INTEGER NOT NULL DEFAULT 0, diagnostics TEXT NOT NULL DEFAULT '{}',
+                    origin TEXT NOT NULL DEFAULT 'unclassified');
+                CREATE INDEX IF NOT EXISTS radar_agent_day ON radar_agent_runs(day,created);
+                CREATE TABLE IF NOT EXISTS radar_agent_operations (
+                    run_id TEXT NOT NULL REFERENCES radar_agent_runs(id), stage TEXT NOT NULL, day TEXT NOT NULL,
+                    status TEXT NOT NULL, reserved INTEGER NOT NULL DEFAULT 0, reported INTEGER NOT NULL DEFAULT 0,
+                    data TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(run_id,stage));
+                CREATE INDEX IF NOT EXISTS radar_agent_operations_day ON radar_agent_operations(day);
+                CREATE TABLE IF NOT EXISTS daily_radar_manual_search (day TEXT PRIMARY KEY, credits INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS daily_radar_archive (
+                    day TEXT NOT NULL, generated TEXT NOT NULL, discovery_run TEXT, recommendations TEXT NOT NULL,
+                    PRIMARY KEY(day, generated));
+                CREATE TABLE IF NOT EXISTS daily_radar_config (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS daily_radar_tracker (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS daily_radar_runs (
+                    day TEXT PRIMARY KEY, started TEXT NOT NULL, status TEXT NOT NULL, generated TEXT,
+                    discovery_run TEXT, tavily_credits INTEGER NOT NULL DEFAULT 0, recommendations TEXT NOT NULL DEFAULT '[]');
                 CREATE TABLE IF NOT EXISTS startup_searches (
                     id TEXT PRIMARY KEY, run_id TEXT NOT NULL UNIQUE REFERENCES runs(id),
                     original TEXT NOT NULL, normalized TEXT NOT NULL, intent TEXT NOT NULL, variants TEXT NOT NULL);
@@ -243,8 +288,11 @@ class DiscoveryStore:
                     PRIMARY KEY(account,id));
                 CREATE INDEX IF NOT EXISTS gmail_message_date ON gmail_messages(account,dated DESC);
                 CREATE INDEX IF NOT EXISTS gmail_message_thread ON gmail_messages(account,thread_id);
-                PRAGMA user_version=6;
             """)
+            db.execute("BEGIN IMMEDIATE")
+            if "origin" not in {row["name"] for row in db.execute("PRAGMA table_info(radar_agent_runs)")}:
+                db.execute("ALTER TABLE radar_agent_runs ADD COLUMN origin TEXT NOT NULL DEFAULT 'unclassified'")
+            db.execute("PRAGMA user_version=7")
 
     def preferences(self, update=None):
         with self.connect() as db:
@@ -261,9 +309,9 @@ class DiscoveryStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             identity = db.execute("SELECT company FROM identities WHERE source=? AND source_key=?", (source, candidate.key)).fetchone()
-            if identity is None and source in {"aipost-search", "aipost-directory", "aipost-funding"}:
+            if identity is None and source in {"aipost-search", "aipost-directory", "aipost-funding", "aipost-grants"}:
                 identity = db.execute("""SELECT company FROM identities WHERE source IN
-                                      ('aipost-search','aipost-directory','aipost-funding') AND source_key=?
+                                      ('aipost-search','aipost-directory','aipost-funding','aipost-grants') AND source_key=?
                                       ORDER BY source LIMIT 1""", (candidate.key,)).fetchone()
             if identity is None and source in {"tavily", "gdelt-doc"}:
                 identity = db.execute("""SELECT company FROM identities
@@ -276,7 +324,7 @@ class DiscoveryStore:
             fields = {"website", "location", "stage", "size", "company_status", "industry", "founded", "founder", "remote"}
             old_source = data.get("primary_source")
             use_candidate = not row or source == "manual" or (
-                old_source != "manual" and source not in {"aipost-funding", "tavily", "gdelt-doc"} and
+                old_source != "manual" and source not in {"aipost-funding", "aipost-grants", "tavily", "gdelt-doc"} and
                 (source != "show-hn" or old_source == "show-hn" or old_source is None))
             name = candidate.name if use_candidate else row["name"]
             if row and row["name"].casefold() != candidate.name.casefold():
@@ -358,18 +406,97 @@ class DiscoveryStore:
                         item["excerpt"] = discovery_excerpt(item["excerpt"], *names, title=(
                             source_title if item["url"] == company.get("source_url") else ""))
                 evidence = [item for item in evidence if item["excerpt"]]
+                company["evidence"] = evidence
+                radar_issue = radar_identity_issue(company)
+                company["radar_quarantine"] = radar_issue or radar_source_issue(company)
+                if radar_issue and not company.get("identity_review"):
+                    company["identity_review"] = radar_issue
+                category, reason, source = company_category(company, evidence)
+                maturity, _, maturity_reason, maturity_source = maturity_evidence(company, evidence)
+                company.update(category=category, category_reason=reason, category_source=source,
+                               maturity=maturity, maturity_reason=maturity_reason, maturity_source=maturity_source)
+                company["entity_type"] = company_entity(company) if not radar_issue else "unverified startup lead"
                 company.update(rank(company, evidence, found, preferences, profile, self.discovery_cache))
+                board = db.execute("SELECT * FROM discovery_boards WHERE company=?", (row["id"],)).fetchone()
+                hiring = board_evidence(board, now())
+                if hiring:
+                    company["board_hiring"] = hiring
+                    verified_job = next((job for job in hiring["jobs"] if job["kind"] == "Active advertised internship"), None)
+                    if verified_job:
+                        company["confirmed_internship"] = True
+                        company["signals"].insert(0, {
+                            "id": digest(verified_job["url"]), "kind": "Internship opening", "url": verified_job["url"],
+                            "excerpt": verified_job["title"], "published": verified_job["first_seen"],
+                            "freshness": "fresh", "opening": True, "strength": 100,
+                        })
+                company["relationships"] = [dict(item) for item in db.execute(
+                    "SELECT kind, organization AS name, source_url, excerpt FROM discovery_relationships WHERE company=? ORDER BY kind, name_key",
+                    (row["id"],))]
                 company["has_research"] = db.execute("SELECT 1 FROM research_reports WHERE company=? AND status IN ('completed','partial') LIMIT 1", (row["id"],)).fetchone() is not None
                 result.append(company)
             return result
 
+    def add_relationship(self, company_id, relationship):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO discovery_relationships VALUES (?,?,?,?,?,?)",
+                       (company_id, relationship.kind, " ".join(relationship.name.casefold().split()),
+                        relationship.source_url, relationship.name, relationship.excerpt))
+            db.execute("INSERT OR IGNORE INTO evidence VALUES (?,?,?,?,?,?,NULL)",
+                       (digest(company_id, relationship.kind, relationship.name, relationship.source_url, relationship.excerpt),
+                        company_id, relationship.kind, relationship.source_url, relationship.excerpt, now().isoformat()))
+
+    def set_company_category(self, company_id, category):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT data FROM companies WHERE id=?", (company_id,)).fetchone()
+            if not row:
+                return False
+            data = json.loads(row["data"])
+            if category is None:
+                data.pop("category_override", None)
+            else:
+                data["category_override"] = category
+            db.execute("UPDATE companies SET data=? WHERE id=?", (json.dumps(data), company_id))
+            return True
+
     def profile(self, update=None):
         with self.connect() as db:
             if update is not None:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT data FROM technical_profile WHERE id=1").fetchone()
+                if row and "career" not in update.model_fields_set:
+                    update.career = Profile.model_validate_json(row[0]).career
                 db.execute("INSERT OR REPLACE INTO technical_profile VALUES(1,?)", (update.model_dump_json(),))
                 return update
             row = db.execute("SELECT data FROM technical_profile WHERE id=1").fetchone()
             return Profile.model_validate_json(row[0]) if row else Profile()
+
+    def career_snapshot(self, update=None, revision=None):
+        with self.connect() as db:
+            if update is not None:
+                db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT data FROM technical_profile WHERE id=1").fetchone()
+            raw = row[0] if row else ""
+            version = digest(raw)
+            profile = Profile.model_validate_json(raw) if raw else Profile()
+            pref = db.execute("SELECT data FROM preferences WHERE id=1").fetchone()
+            existing = bool(pref or (row and (profile.career.updated_at is None)) or db.execute(
+                "SELECT 1 FROM companies LIMIT 1").fetchone())
+            if update is not None:
+                if revision != version:
+                    raise ValueError("The profile changed in another window. Review the latest profile before saving.")
+                update.career.updated_at = now().isoformat()
+                if update.career.onboarding_status == "completed":
+                    update.career.completed_at = profile.career.completed_at or now().isoformat()
+                raw = update.model_dump_json()
+                db.execute("INSERT OR REPLACE INTO technical_profile VALUES(1,?)", (raw,))
+                return update, digest(raw), existing
+            if not profile.career.updated_at:
+                saved = Preferences.model_validate_json(pref[0]) if pref else None
+                profile.career.skills = list(dict.fromkeys([*profile.languages, *profile.frameworks]))[:30]
+                profile.career.cities = [value for value in (profile.locations or (saved.locations if saved else [])) if len(value) <= 120][:30]
+                profile.career.interests = [value for value in (saved.interests if saved else []) if len(value) <= 120][:30]
+            return profile, version, existing
 
     def mark(self, company_id, field, value):
         if field not in {"watchlist", "dismissed", "notes"}:
@@ -381,6 +508,14 @@ class DiscoveryStore:
         with self.connect() as db:
             states = {row["id"]: dict(row) for row in db.execute("SELECT * FROM sources")}
         return [source | states.get(source["id"], {}) for source in SOURCES]
+
+    def source_choices(self):
+        with self.connect() as db:
+            return {row["id"]: bool(row["enabled"]) for row in db.execute("SELECT * FROM discovery_source_settings")}
+
+    def set_source_choice(self, source, enabled):
+        with self.connect() as db:
+            db.execute("INSERT OR REPLACE INTO discovery_source_settings VALUES (?,?)", (source, enabled))
 
     def record_source(self, source, error=None):
         date = now().isoformat()
@@ -499,6 +634,11 @@ class DiscoveryStore:
                 return None
             return {row["company"]: json.loads(row["data"]) for row in db.execute(
                 "SELECT company,data FROM startup_search_results WHERE search_id=?", (search_id,))}
+
+    def known_company_ids(self, run_id):
+        with self.connect() as db:
+            return {row[0] for row in db.execute(
+                "SELECT company FROM discovery_run_companies WHERE run_id=? AND created=0", (run_id,))}
 
     def new_company_ids(self, run_id):
         with self.connect() as db:

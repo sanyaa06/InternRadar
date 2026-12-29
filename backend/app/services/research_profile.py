@@ -4,13 +4,94 @@ import os
 import re
 from pathlib import Path
 from functools import lru_cache
-from typing import Annotated
+from datetime import date
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 Short = Annotated[str, Field(max_length=120)]
 Text = Annotated[str, Field(max_length=800)]
 ListOfTerms = Annotated[list[Short], Field(max_length=30)]
+Link = Annotated[str, Field(max_length=400)]
+
+
+def validate_link(value):
+    if not value:
+        return ""
+    value = value.strip()
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or any(c.isspace() for c in value):
+        raise ValueError("Enter a valid HTTP or HTTPS URL.")
+    return value
+
+
+class Experience(BaseModel):
+    organization: Short = ""
+    role: Short = ""
+    kind: Literal["Internship", "Employment", "Volunteering", "Research", "Freelance", "Other"] = "Internship"
+    start: date | None = None
+    end: date | None = None
+    description: Text = ""
+    contributions: Text = ""
+
+    @model_validator(mode="after")
+    def chronological(self):
+        if self.start and self.end and self.end < self.start:
+            raise ValueError("End date must be on or after start date.")
+        return self
+
+
+class CareerDetails(BaseModel):
+    schema_version: Literal[1] = 1
+    full_name: Short = ""
+    display_name: Short = ""
+    email: Annotated[str, Field(max_length=254)] = ""
+    stage: Literal["", "Student", "Recent graduate / Fresher", "Early-career professional", "Career switcher", "Other"] = ""
+    institution: Short = ""
+    degree: Short = ""
+    field_of_study: Short = ""
+    graduation_year: int | None = Field(None, ge=1900, le=2100)
+    study_year: Short = ""
+    current_role: Short = ""
+    years_experience: float | None = Field(None, ge=0, le=70)
+    opportunity_types: ListOfTerms = Field(default_factory=list)
+    interests: ListOfTerms = Field(default_factory=list)
+    cities: ListOfTerms = Field(default_factory=list)
+    countries: ListOfTerms = Field(default_factory=list)
+    work_modes: ListOfTerms = Field(default_factory=list)
+    flexible_location: bool = False
+    relocate: bool = False
+    availability: Short = ""
+    start_date: date | None = None
+    season: Short = ""
+    skills: ListOfTerms = Field(default_factory=list)
+    experience: list[Experience] = Field(default_factory=list, max_length=12)
+    github: Link = ""
+    linkedin: Link = ""
+    portfolio: Link = ""
+    website: Link = ""
+    signature: Annotated[str, Field(max_length=300)] = ""
+    local_template: bool = False
+    onboarding_status: Literal["new", "in_progress", "limited", "completed"] = "new"
+    current_step: int = Field(1, ge=1, le=4)
+    completed_at: str | None = None
+    updated_at: str | None = None
+
+    @field_validator("email")
+    @classmethod
+    def email_format(cls, value):
+        value = value.strip()
+        if value and not re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", value):
+            raise ValueError("Enter a valid email address.")
+        return value
+
+    @field_validator("skills", "interests", "cities", "countries", "opportunity_types", "work_modes")
+    @classmethod
+    def distinct_terms(cls, values):
+        return list({term.strip().casefold(): term.strip() for term in reversed(values) if term.strip()}.values())[::-1]
+
+    _validate_urls = field_validator("github", "linkedin", "portfolio", "website")(validate_link)
 
 
 class Project(BaseModel):
@@ -20,9 +101,13 @@ class Project(BaseModel):
     engineering_problems: Text = ""
     achievements: Text = ""
     portfolio_url: Annotated[str, Field(max_length=400)] = ""
+    github_url: Link = ""
+    demo_url: Link = ""
+    _validate_urls = field_validator("github_url", "demo_url")(validate_link)
 
 
 class Profile(BaseModel):
+    career: CareerDetails = Field(default_factory=CareerDetails)
     research_excerpt: Annotated[str, Field(max_length=1200)] = ""
     roles: ListOfTerms = Field(default_factory=list)
     languages: ListOfTerms = Field(default_factory=list)
@@ -41,6 +126,7 @@ class Profile(BaseModel):
 
     def technical_text(self):
         return " ".join([*self.roles, *self.languages, *self.frameworks, *self.domains, *self.industries, *self.learning,
+                          *self.career.skills, *self.career.interests,
                           *(f"{p.name} {p.description} {' '.join(p.technologies)} {p.engineering_problems}" for p in self.projects)])
 
 

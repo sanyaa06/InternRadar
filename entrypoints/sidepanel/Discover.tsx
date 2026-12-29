@@ -1,3 +1,5 @@
+import { COMPANY_CATEGORIES, type CompanyCategory } from '@/src/intelligence/companyRadar';
+import { Contribution } from './Contribution';
 import { PanelDialog } from './PanelDialog';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import type { Application, ApplicationDraft } from '@/src/types/application';
@@ -7,6 +9,7 @@ import { COMPANY_TABS, openWorkspace, type CompanyTab } from '@/src/ui/navigatio
 import { Pagination, Tabs } from '@/src/ui/Primitives';
 import { gmailMessages, outreachDrafts, type GmailMessage, type OutreachDraft } from '@/src/storage/outreach';
 import { useComposer } from './OutreachComposer';
+import { useCareerProfile } from '@/src/storage/careerProfile';
 import { ContactIntelligence } from './ContactIntelligence';
 import { ComposeEmailButton } from './OutreachComposer';
 
@@ -22,6 +25,16 @@ interface Signal {
 interface Company {
   id: string;
   name: string;
+  category?: CompanyCategory;
+  category_reason?: string;
+  category_override?: CompanyCategory;
+  category_source?: string;
+  relationships?: { kind: string; name: string; source_url: string; excerpt: string }[];
+  board_hiring?: {
+    provider: string; board_url: string; status: string; last_refresh?: string;
+    jobs: { title: string; url: string; kind: string }[];
+    historical: { title: string; url: string; kind: string }[];
+  };
   domain?: string;
   description: string;
   website?: string;
@@ -79,7 +92,7 @@ interface Preferences {
   concurrency: number; timeout_seconds: number; max_bytes: number; ai_budget: number; weights: Record<string, number>;
   search_budget: number; web_daily_budget: number; web_monthly_budget: number; candidates_per_query: number; catalog_max_bytes: number; cache_hours: number; mode: Mode; channels: Channel[];
 }
-const CHANNELS = ['search', 'event', 'directory', 'community'] as const;
+const CHANNELS = ['search', 'event', 'directory', 'community', 'grants'] as const;
 type Channel = typeof CHANNELS[number];
 const VIEWS = { results: 'Results', new: 'New', library: 'Library', watchlist: 'Watchlist' } as const;
 type View = keyof typeof VIEWS;
@@ -148,9 +161,13 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
   onCompanyNavigate?: (id: string | undefined, tab: CompanyTab) => void;
 }) {
   const [preferences, setPreferences] = useState<Preferences>();
+  const profile = useCareerProfile()?.profile;
+  const suggestedQuery = profile ? [profile.roles[0] || profile.career.interests[0] || profile.industries[0],
+    profile.career.opportunity_types[0], profile.career.cities[0] || profile.career.countries[0]].filter(Boolean).join(' ') : '';
   const [sources, setSources] = useState<Source[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
-  const [pageResult, setPageResult] = useState<{ key: string; items: Company[]; total: number }>();
+  const [classification, setClassification] = useState<CompanyCategory | "">("");
+  const [pageResult, setPageResult] = useState<{ key: string; items: Company[]; total: number; category_counts?: Partial<Record<CompanyCategory, number>> }>();
   const [resultError, setResultError] = useState<{ key: string; message: string }>();
   const [activeRunId, setActiveRunId] = useState<string>();
   const [selectedRun, setSelectedRun] = useState<Run>();
@@ -195,6 +212,7 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
   }
   if (view === 'watchlist') params.set('watchlist', 'true');
   if (view === 'library' && libraryFilter !== 'active') params.set(libraryFilter, 'true');
+  if (classification) params.set('category', classification);
   if (researched) params.set('researched', 'true');
   const listURL = view === 'results' && !activeRun?.search_id || view === 'new' && !activeRunId
     ? '' : `/companies?${params}`;
@@ -275,7 +293,7 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
     if (!listURL) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      void api<{ items: Company[]; total: number }>(listURL, 'GET', undefined,
+      void api<{ items: Company[]; total: number; category_counts?: Partial<Record<CompanyCategory, number>> }>(listURL, 'GET', undefined,
         AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]))
         .then(result => { if (!controller.signal.aborted) setPageResult({ ...result, key: resultKey }); })
         .catch(caught => {
@@ -302,16 +320,16 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
   }
 
   const refresh = useCallback(() => setReload(value => value + 1), []);
-  const selectedChannels = channels ?? preferences?.channels ?? [...CHANNELS];
+  const selectedChannels = channels ?? preferences?.channels ?? CHANNELS.filter(channel => channel !== "grants");
   const mark = (company: Company, key: 'watchlist' | 'dismiss', enabled: boolean) => action(async () => {
     const updated = await api<Company>(`/companies/${company.id}/${key}`, 'POST', { enabled });
     if (detail?.id === updated.id) setDetail(updated);
     refresh();
   });
-  const showDetail = (company: Company) => action(async () => {
+  const showDetail = (company: Company, tab: CompanyTab = 'Overview') => action(async () => {
     const value = await api<Company>(`/companies/${company.id}`);
-    setDetail(value); setNotes(value.notes ?? ''); setLocalCompanyTab('Overview');
-    onCompanyNavigate?.(value.id, 'Overview');
+    setDetail(value); setNotes(value.notes ?? ''); setLocalCompanyTab(tab);
+    onCompanyNavigate?.(value.id, tab);
   });
   const closeDetail = () => { setDetail(undefined); setNotice(''); onCompanyNavigate?.(undefined, 'Overview'); };
   function showView(next: View, run?: Run) {
@@ -375,10 +393,11 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
     <div className="section-heading"><h2>Startup Radar</h2></div>
     <form className="discovery-form" onSubmit={event => { event.preventDefault(); startSearch(false); }}>
       <label>Search by industry, technology, or location
-        <input value={scanQuery} maxLength={220} onChange={event => setScanQuery(event.target.value)} placeholder="Small Voice AI startups in Bengaluru" required />
+        <input value={scanQuery} maxLength={220} onChange={event => setScanQuery(event.target.value)} placeholder="Search by role, industry, or location" required />
       </label>
       <div className="tracker-actions">
         <button className="primary-button" disabled={busy || running || !scanQuery.trim()}>Search startups</button>
+        {suggestedQuery && <button type="button" className="secondary-button" onClick={() => setScanQuery(suggestedQuery.slice(0, 220))}>Use my preferences</button>}
         <button type="button" className="secondary-button" disabled={busy || running || !activeRun?.query}
           onClick={() => startSearch(true)}>Refresh sources</button>
         <button type="button" className="secondary-button" onClick={() => { setImportSource(undefined); setShowImport(value => !value); }}>{showImport ? 'Close import' : 'Import source'}</button>
@@ -557,6 +576,11 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
       {view === 'library' && <label>Library filter<select value={libraryFilter} onChange={event => { setLibraryFilter(event.target.value as LibraryFilter); setPage(0); }}>
         <option value="active">Active companies</option><option value="internship">Confirmed internships</option><option value="dismissed">Dismissed</option><option value="review">Identity needs review</option>
       </select></label>}
+      <label>Company category<select value={classification} onChange={event => {
+        setClassification(event.target.value as CompanyCategory | ''); setPage(0);
+      }}><option value="">All company categories</option>
+        {COMPANY_CATEGORIES.map(category => <option key={category} value={category}>{category}{currentResult?.category_counts && ` (${currentResult.category_counts[category] ?? 0})`}</option>)}
+      </select></label>
       <label>Sort<select value={sort} onChange={event => { setSort(event.target.value); setPage(0); }}>
         {view === 'results' && <>
           <option value="relevance">Query relevance</option><option value="search_priority">Combined search priority</option>
@@ -575,7 +599,11 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
         ? 'Sources failed and no saved companies matched. See scan diagnostics.' : 'No companies matched the query in the available sources.'
       : view === 'new' ? 'No new company records in this scan. Existing companies may be in Results.'
       : 'No companies match these filters.'}</p>}
-    {activeLeads.map(company => <article className="company-row" key={company.id}>
+    {COMPANY_CATEGORIES.map(category => {
+      const group = activeLeads.filter(company => (company.category ?? 'Unknown') === category);
+      return group.length > 0 && <section aria-label={category} key={category}>
+        <h3>{category} · {currentResult?.category_counts?.[category] ?? group.length}</h3>
+        {group.map(company => <article className="company-row" key={company.id}>
       <div><h3>{company.name}</h3>
       {company.description && <p className="line-preview">{evidenceText(company.description, 210)}</p>}
       <p className="muted">{[company.location, company.industry || company.domains?.[0],
@@ -587,7 +615,11 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
       </div>
       <div className="company-row-actions">
         <button className="secondary-button" disabled={busy} onClick={() => void showDetail(company)}>View company</button>
+        <button className="secondary-button" disabled={busy} onClick={() => void showDetail(company, 'Contacts')}>Find people and emails</button>
+        <button className="secondary-button" disabled={busy} onClick={() => void showDetail(company, 'Research')}>Research company</button>
         <button className="secondary-button" disabled={busy} aria-pressed={company.watchlist} onClick={() => void mark(company, 'watchlist', !company.watchlist)}>{company.watchlist ? 'Watchlisted' : 'Bookmark'}</button>
+        <button className="primary-button" onClick={() => onTrack(startupDraft(company))}>Track application</button>
+        <ComposeEmailButton context={{ company: company.name, companyId: company.id, startupId: company.id, advertised: Boolean(company.confirmed_internship), purpose: company.confirmed_internship ? 'Advertised internship' : 'Speculative outreach' }} />
       <details className="row-more"><summary aria-label={`More actions for ${company.name}`}>More</summary>
       {company.matching_evidence?.slice(0, 1).map(evidence => <p className="discovery-match" key={evidence.url}>
         {evidenceText(evidence.excerpt)} · <Link url={evidence.url}>Match evidence</Link> · {evidence.cache}
@@ -596,11 +628,12 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
       <div className="tracker-actions">
         <Link url={company.website}>Website</Link><Link url={company.source_url}>View source</Link>
         <button className="secondary-button" disabled={busy} onClick={() => void mark(company, 'dismiss', !company.dismissed)}>{company.dismissed ? 'Restore' : 'Dismiss'}</button>
-        <button className="primary-button" onClick={() => onTrack(startupDraft(company))}>Track outreach</button>
-        <ComposeEmailButton context={{ company: company.name, companyId: company.id, startupId: company.id, advertised: Boolean(company.confirmed_internship), purpose: company.confirmed_internship ? 'Advertised internship' : 'Speculative outreach' }} />
+
       </div>
       </details></div>
     </article>)}
+      </section>;
+    })}
     <Pagination page={page} total={total} size={PAGE} onChange={setPage} />
     {detail && <PanelDialog titleId="company-detail-title" onDismiss={closeDetail}>
       <section className="modal">
@@ -625,13 +658,68 @@ export function Discover({ records, onTrack, openCompanyId, linkedinContext, wat
         <button className="secondary-button" disabled={busy} onClick={() => void mark(detail, 'watchlist', !detail.watchlist)}>{detail.watchlist ? 'Watchlisted' : 'Watchlist'}</button>
         <button className="secondary-button" onClick={() => { onTrack(startupDraft(detail)); closeDetail(); }}>Track outreach</button>
       </div>
+      <div className="tracker-actions">
+        <button className="primary-button" onClick={() => void showDetail(detail, 'Contacts')}>Find people and emails</button>
+        <button className="secondary-button" onClick={() => void showDetail(detail, 'Research')}>Research company</button>
+        <ComposeEmailButton context={{ company: detail.name, companyId: detail.id, startupId: detail.id }} />
+        <button className="secondary-button" onClick={() => onTrack(startupDraft(detail))}>Track application</button>
+      </div>
       <Tabs label="Company detail sections" values={COMPANY_TABS} selected={section}
         onChange={tab => { setLocalCompanyTab(tab); onCompanyNavigate?.(detail.id, tab); }}>
       {section === 'Overview' && <>
+      <label>Company category<select value={detail.category_override ?? ''} disabled={busy} onChange={event => {
+        const category = event.target.value || null;
+        void action(async () => {
+          setDetail(await api<Company>(`/companies/${detail.id}/category`, 'PUT', { category }));
+          refresh();
+        });
+      }}><option value="">Use evidence · {detail.category || 'Unknown'}</option>
+        {COMPANY_CATEGORIES.map(category => <option key={category}>{category}</option>)}
+      </select></label>
+      {detail.category_reason && <p>{detail.category_reason} <Link url={detail.category_source}>Classification source</Link></p>}
+      <Contribution key={detail.id} companyId={detail.id} onResearch={() => {
+        setLocalCompanyTab('Research'); onCompanyNavigate?.(detail.id, 'Research');
+      }} />
       <p>{[detail.industry, detail.location, detail.remote, detail.stage, detail.size && `${detail.size} people`, ...detail.domains ?? []].filter(Boolean).join(' · ')}</p>
       {(detail.company_status || detail.founded || detail.founder) && <p>{[
         detail.company_status, detail.founded && `Founded ${detail.founded}`, detail.founder && `Source lists founder ${detail.founder}`,
       ].filter(Boolean).join(' · ')}</p>}
+      <details><summary>Employer job board</summary>
+        <p>{detail.board_hiring?.status || 'No verified vacancy'}</p>
+        {detail.board_hiring && <p><Link url={detail.board_hiring.board_url}>Public job board</Link>
+          {detail.board_hiring.last_refresh && ` · Checked ${new Date(detail.board_hiring.last_refresh).toLocaleString()}`}</p>}
+        <ul>{detail.board_hiring?.jobs.slice(0, 6).map(job => <li key={job.url}><Link url={job.url}>{job.title}</Link> · {job.kind}</li>)}</ul>
+        {!!detail.board_hiring?.historical.length && <p className="muted">{detail.board_hiring.historical.length} historical postings retained.</p>}
+        <form key={detail.id} className="discovery-form" onSubmit={event => {
+          event.preventDefault();
+          const url = String(new FormData(event.currentTarget).get('board'));
+          void action(async () => {
+            setDetail(await api<Company>(`/companies/${detail.id}/job-board`, 'PUT', { url }));
+            setNotice('Board saved. Enable its source in Settings to include it in discovery scans.');
+          });
+        }}>
+          <label>Employer-confirmed Greenhouse, Lever, or Ashby board URL
+            <input name="board" required type="url" defaultValue={detail.board_hiring?.board_url} />
+          </label>
+          <button type="submit" className="secondary-button" disabled={busy}>Save public job board</button>
+        </form>
+      </details>
+      <details><summary>Investor, accelerator and parent relationships</summary>
+        {detail.relationships?.map(item => <p key={JSON.stringify([item.kind, item.name, item.source_url])}>
+          {item.kind} · {item.name} · <Link url={item.source_url}>Relationship source</Link><br />{item.excerpt}
+        </p>)}
+        <form key={detail.id} className="discovery-form" onSubmit={event => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          void action(async () => setDetail(await api<Company>(`/companies/${detail.id}/relationships`, 'PUT', Object.fromEntries(form))));
+        }}>
+          <label>Relationship<select name="kind"><option>Investor</option><option>Accelerator</option><option>Parent organization</option></select></label>
+          <label>Organization<input name="name" required maxLength={140} /></label>
+          <label>Public citation<input name="source_url" type="url" required maxLength={1000} /></label>
+          <label>Supporting fact<textarea name="excerpt" rows={2} required minLength={10} maxLength={500} /></label>
+          <button type="submit" className="secondary-button" disabled={busy}>Save relationship</button>
+        </form>
+      </details>
       <p>Missing information · {detail.missing.join(', ') || 'None of the tracked fields'}</p>
       <div className="tracker-actions"><Link url={detail.website}>Company website</Link><Link url={detail.source_url}>Latest source</Link></div>
       <p>Sources · {detail.sources.join(', ')}</p>
@@ -708,6 +796,56 @@ function CompanyOutreach({ company, records }: { company: Company; records: Appl
   </section>;
 }
 
+interface ManagedSource {
+  id: string; name: string; available: boolean; enabled: boolean; last_success?: string; last_error?: string;
+  diagnostics: { status?: string; candidates?: number; retrieved?: number | string; accepted?: number; rejected?: number;
+    duplicates?: number; new_companies?: number; cache_hits?: number; cache?: string; error?: string };
+  contributions: number; credits?: number; boards?: number | null; policy_url?: string;
+}
+
+function SourceManagement() {
+  const [open, setOpen] = useState(false);
+  const [sources, setSources] = useState<ManagedSource[]>([]);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    void api<ManagedSource[]>('/source-management', 'GET', undefined, controller.signal)
+      .then(setSources).catch(() => { if (!controller.signal.aborted) setError('Source status is unavailable.'); });
+    return () => controller.abort();
+  }, [open]);
+
+  return <details onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>Discovery sources</summary>
+    {error && <p role="alert">{error}</p>}
+    {sources.map(source => <div key={source.id} className="company-row">
+      <div>
+        <label><input type="checkbox" checked={source.enabled} disabled={saving} onChange={event => {
+          setSaving(true); setError('');
+          void api<ManagedSource[]>(`/source-management/${source.id}`, 'PUT', { enabled: event.target.checked })
+            .then(setSources).catch(() => setError('Could not save the source setting.')).finally(() => setSaving(false));
+        }} /> {source.name}</label>
+        <p>{source.available ? source.diagnostics.status || 'Awaiting refresh' : 'Provider unavailable'}
+          {source.last_success && ` · Last refreshed ${new Date(source.last_success).toLocaleString()}`}
+          {source.boards != null && ` · ${source.boards} linked employer boards`}
+        </p>
+        <details><summary>Retrieval diagnostics</summary>
+          <dl>{[
+            ['Candidates retrieved', source.diagnostics.candidates || (typeof source.diagnostics.retrieved === 'number' ? source.diagnostics.retrieved : undefined)],
+            ['New companies', source.diagnostics.new_companies], ['Accepted candidates', source.diagnostics.accepted],
+            ['Rejected candidates', source.diagnostics.rejected], ['Duplicate candidates', source.diagnostics.duplicates],
+            ['Radar contributions across recent shortlists', source.contributions],
+            ['Cache hits', source.diagnostics.cache_hits ?? (source.diagnostics.cache === 'cached' ? 1 : undefined)], ['External search credits', source.credits],
+          ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value ?? 'Unrecorded'}</dd></div>)}</dl>
+          {(source.last_error || source.diagnostics.error) && <p>{source.last_error || source.diagnostics.error}</p>}
+          <Link url={source.policy_url}>Access documentation</Link>
+        </details>
+      </div>
+    </div>)}
+  </details>;
+}
+
 export function DiscoverySettings() {
   const [preferences, setPreferences] = useState<Preferences>();
   const [providers, setProviders] = useState<{ id: string; available: boolean; scope: string; reason?: string; daily_limit?: number; monthly_limit?: number }[]>([]);
@@ -724,6 +862,7 @@ export function DiscoverySettings() {
     return () => controller.abort();
   }, []);
   return <>
+    <SourceManagement />
     <details><summary>Search providers</summary>{providers.map(provider => <p key={provider.id}>
       <strong>{provider.id}</strong> · {provider.available ? provider.scope : provider.reason || 'Unavailable'}
       {provider.daily_limit !== undefined && ` · ${provider.daily_limit} daily / ${provider.monthly_limit} monthly`}

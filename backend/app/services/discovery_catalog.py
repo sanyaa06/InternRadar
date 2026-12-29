@@ -18,6 +18,7 @@ from app.services.discovery_sources import Candidate, public_link
 ORIGIN = "https://aipost.in"
 CATALOG = "/data/companies.json"
 FEED = "/feed/funding.xml"
+GRANTS_FEED = "/feed/grants.xml"
 PROVIDER = "aipost-search"
 INDIAN_HUBS = ("bengaluru", "bangalore", "mumbai", "delhi", "gurgaon", "gurugram", "noida",
                "pune", "chennai", "hyderabad", "coimbatore", "ahmedabad", "kochi", "kolkata", "jaipur", "india")
@@ -39,7 +40,7 @@ def safe_reference(value):
 
 
 async def retrieve(path: str, limit: int, timeout: int, transport=None) -> bytes:
-    if path not in {CATALOG, FEED}:
+    if path not in {CATALOG, FEED, GRANTS_FEED}:
         raise ValueError("Unknown published source path")
     async with asyncio.timeout(timeout):
         if transport is None:
@@ -197,7 +198,7 @@ class FundingRSS:
     source_type = "event"
 
     @staticmethod
-    def parse(body, catalog, limit):
+    def parse(body, catalog, limit, *, grants=False):
         if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
             raise ValueError("RSS declarations are unsupported")
         root = ElementTree.fromstring(body)
@@ -209,24 +210,28 @@ class FundingRSS:
             url = safe_reference(item.findtext("link"))
             if not url or urlsplit(url).hostname != "aipost.in":
                 continue
-            # Resolve exactly one company and require an actual funding verb in the headline.
+            if grants and not re.search(r"\bgrant\b", title, re.I):
+                continue
+            verbs = (r"receives|received|awarded|wins|won|secures|secured" if grants else
+                     r"raises|raised|has raised|secures|secured|closes|closed")
+            # Resolve exactly one known company and require an actual award or funding event.
             matches = [candidate for candidate in catalog if re.match(
-                re.escape(candidate.name) + r"(?:['’]s)?\s+(?:raises|raised|has raised|secures|secured|closes|closed)\b",
+                re.escape(candidate.name) + rf"(?:['’]s)?\s+(?:{verbs})\b",
                 title, re.I)]
-            if len(matches) != 1 or re.search(r"\b(?:in talks|plans to|reportedly seeking|fund launches)\b", title, re.I):
+            if len(matches) != 1 or re.search(r"\b(?:in talks|plans to|reportedly seeking|fund launches|grant applications|to apply|opens applications)\b", title, re.I):
                 continue
             candidate = matches[0]
             try:
                 published = parsedate_to_datetime(item.findtext("pubDate")).astimezone(timezone.utc).isoformat()
             except (TypeError, ValueError, OverflowError):
                 published = None
-            stage = EARLY_STAGE.search(title)
-            evidence = (*candidate.field_evidence, ("funding announcement", url, title[:450]))
+            stage = None if grants else EARLY_STAGE.search(title)
+            evidence = (*candidate.field_evidence, ("grant announcement" if grants else "funding announcement", url, title[:450]))
             if stage:
                 evidence += (("stage", url, title[:450]),)
             amount = re.search(r"(?:USD\s*|INR\s*|US\$\s*|\$\s*|₹\s*|Rs\.?\s*)[\d,.]+\s*(?:million|billion|crore|lakh|m\b|bn\b)", title, re.I)
             if amount:
-                evidence += (("Reported funding amount", url, amount[0]),)
+                evidence += (("Reported grant amount" if grants else "Reported funding amount", url, amount[0]),)
             results.append(replace(candidate, url=url, excerpt=title[:450], published=published,
                                    source_title=title[:450], stage=stage[0].title() if stage else candidate.stage,
                                    field_evidence=evidence, retrieved=datetime.now(timezone.utc).isoformat()))

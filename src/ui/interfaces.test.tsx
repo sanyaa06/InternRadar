@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { QuickCapture } from '../../entrypoints/popup/QuickCapture';
 import App from '../../entrypoints/sidepanel/App';
+import { Today } from '../../entrypoints/sidepanel/WorkspaceViews';
 import { OutreachProvider } from '../../entrypoints/sidepanel/OutreachComposer';
 import { ASSISTANT_HANDOFF, popupSource, readRoute, routeQuery } from './navigation';
 import type { Opportunity } from '../types/opportunity';
@@ -69,7 +70,7 @@ it('shows three recent captures, updates the list, and hands off directly to the
     await act(async () => { container.querySelector<HTMLButtonElement>('.compact-row')!.click(); });
     expect(createTab).toHaveBeenCalledWith({ url: 'chrome-extension://fake/workspace.html?page=Saved&opportunity=capture-0' });
     stored = [capture('Newest', 5), ...stored];
-    await act(async () => { events.addListener.mock.calls[0]![0]({ internradar_opportunities: {} }, 'local'); });
+    await act(async () => { events.addListener.mock.calls.at(-1)![0]({ internradar_opportunities: {} }, 'local'); });
     expect(container.querySelectorAll('.compact-row')).toHaveLength(3);
     expect(container.textContent).toContain('Newest');
   } finally {
@@ -202,4 +203,68 @@ it('opens an existing application with advanced details collapsed without updati
   } finally {
     await act(async () => { root.unmount(); });
   }
+});
+
+it('groups Saved captures by company category and keeps uncertain captures in Unknown', async () => {
+  window.history.replaceState(null, '', '?page=Saved');
+  const stored = [{ ...capture('Startup capture', 12), startupId: 'startup' }, capture('Unclassified capture', 13)];
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('/company-categories') ? { startup: 'Startup' } : { status: 'ok' })));
+  vi.stubGlobal('browser', {
+    tabs: eventsForTabs, runtime: { onMessage: event() },
+    storage: { local: { get: async (key: string) => key === 'internradar_opportunities' ? { [key]: stored } : {} }, onChanged: events },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(<App workspace />); });
+    expect(container.querySelector('[aria-label="Startup"]')?.textContent).toContain('Startup capture');
+    expect(container.querySelector('[aria-label="Unknown"]')?.textContent).toContain('Unclassified capture');
+    const filter = container.querySelector<HTMLSelectElement>('select[aria-label="Company category"]')!;
+    await act(async () => {
+      filter.value = 'Startup';
+      filter.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(container.querySelector('[aria-label="Unknown"]')).toBeNull();
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+});
+
+it('shows independent saved-opportunity navigation and contact tools without spending credits on open', async () => {
+  window.history.replaceState(null, '', '?page=Saved&opportunity=capture-0');
+  const saved = { ...capture('Cedar', 0), startupId: 'cedar', originalUrl: 'https://www.linkedin.com/feed/update/urn:li:activity:123/',
+    source: 'LinkedIn', authorName: 'Cedar Founder', rawText: 'Cedar is hiring a software engineer.' };
+  const fetcher = vi.fn(async (_input: string, _options?: RequestInit) => Response.json({ items: [], contacts: [], channels: [] }));
+  vi.stubGlobal('fetch', fetcher);
+  vi.stubGlobal('browser', {
+    tabs: { query: async () => [activeTab], ...eventsForTabs },
+    runtime: { onMessage: events },
+    storage: { local: { get: async () => ({ internradar_opportunities: [saved] }) }, onChanged: events },
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(<OutreachProvider><App workspace /></OutreachProvider>); });
+    const nav = container.querySelector('nav[aria-label="Saved opportunity navigation"]');
+    expect([...nav!.querySelectorAll('button')].map(button => button.textContent)).toEqual(['← All saved opportunities', 'Open company']);
+    for (const label of ['Find people and emails', 'Research company', 'How can I contribute?', 'Compose email', 'Track application', 'Retry author detection', 'Find author']) {
+      expect(container.textContent).toContain(label);
+    }
+    await act(async () => { [...container.querySelectorAll('button')].find(button => button.textContent === 'Find people and emails')!.click(); });
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/companies/cedar/contacts'))).toBe(true);
+    expect(fetcher.mock.calls.filter(([url]) => url.includes('/contacts')).every(([, options]) => !options?.method || options.method === 'GET')).toBe(true);
+  } finally { await act(async () => { root.unmount(); }); }
+});
+
+
+it('shows data-derived workspace empty states', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ items: [] })));
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(<Today opportunities={[]} records={[]} pendingCapture={false} onNavigate={() => undefined} />); });
+    expect(container.textContent).toContain('No saved captures.');
+    expect(container.textContent).toContain('No follow-ups or deadlines need attention.');
+    expect(container.textContent).toContain('No companies on your watchlist.');
+  } finally { await act(async () => { root.unmount(); }); }
 });

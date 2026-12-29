@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from '
 import { PanelDialog } from './PanelDialog';
 import { FixedActionFooter } from '@/src/ui/Primitives';
 import { openWorkspace } from '@/src/ui/navigation';
+import { useCareerProfile } from '@/src/storage/careerProfile';
 import { createDraft, gmailCompose, outreachApi, outreachDrafts, PURPOSES, recipients, templateDraft,
   type ComposeContext, type OutreachDraft } from '@/src/storage/outreach';
 
@@ -23,6 +24,7 @@ export function ComposeEmailButton({context, label = 'Compose email'}: {context:
 
 function Composer({context, startWithDrafts, draftId, onClose}: {context: ComposeContext; startWithDrafts: boolean; draftId?: string; onClose: () => void}) {
   const [draft, setDraft] = useState(() => createDraft(context));
+  const career = useCareerProfile(draft.mode === 'template')?.profile;
   const [saved, setSaved] = useState<OutreachDraft[]>([]);
   const [dirty, setDirty] = useState(false);
   const [showDrafts, setShowDrafts] = useState(startWithDrafts);
@@ -136,7 +138,7 @@ function Composer({context, startWithDrafts, draftId, onClose}: {context: Compos
       <label>To<input value={draft.to} onChange={event => patch({to: event.target.value})} placeholder="name@company.com" /></label>
       <label>CC (optional)<input value={draft.cc} onChange={event => patch({cc: event.target.value})} /></label>
       {draft.mode === 'template' && <div className="tracker-actions">
-        <button className="secondary-button" onClick={() => { if (allowReplace()) patch(templateDraft(draft)); }}>Fill template · 0 AI requests</button>
+        <button className="secondary-button" onClick={() => { if (allowReplace()) patch(templateDraft(draft, career)); }}>Fill template · 0 AI requests</button>
       </div>}
       {!!draft.linkedinPostText && <details open><summary>LinkedIn signal context</summary>
         <p><strong>{draft.linkedinSignalCategory || 'General company mention'}</strong>{draft.linkedinAuthor ? ` · ${draft.linkedinAuthor}` : ''}{draft.linkedinPublishedAt ? ` · ${draft.linkedinPublishedAt}` : ''}</p>

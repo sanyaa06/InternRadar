@@ -111,3 +111,45 @@ describe('Phase 2 structured extraction', () => {
     expect(result.technicalDomains.find(field => field.value === 'AI/ML')?.confidence).toBe('low');
   });
 });
+
+it('replays a hiring-drive header, roles, skills and author employer independently', () => {
+  const result = extractStructuredOpportunity({
+    text: 'ExamplePayments is hiring Java Backend Engineers | Virtual Drive on Sat, 9 Jan\nRoles: Software Development Engineer, Senior Software Development Engineer, Lead Software Development Engineer, Senior Principal Engineer\nCore Java, Spring Boot, Microservices, SQL, DSA, Multithreading, Concurrency, System design\nKnow a strong Java engineer? Please share this.',
+    publishedAt: '2026-12-29T00:00:00Z',
+    linkedInAuthor: { originalProfileVerified: false, employer: 'Staffing Partner', mentionedCompanies: [], repostAuthors: [] },
+  });
+  expect(result.hiringCompanyName?.value).toBe('ExamplePayments');
+  expect(result.authorEmployer?.value).toBe('Staffing Partner');
+  expect(result.recruitmentEvent).toMatchObject({ format: 'Virtual', date: 'Sat, 9 Jan 2027', inferredYear: true });
+  expect(result.workMode.value).toBe('Unknown');
+  expect(result.roleTitles.map(role => role.title)).toEqual(expect.arrayContaining([
+    'Software Development Engineer', 'Senior Software Development Engineer', 'Lead Software Development Engineer', 'Senior Principal Engineer',
+  ]));
+  expect(result.roleTitles.some(role => /know a/i.test(role.title))).toBe(false);
+  expect(result.mentionedSkills?.map(skill => skill.value)).toEqual(expect.arrayContaining(['Core Java', 'Spring Boot', 'DSA', 'Multithreading', 'Concurrency', 'System design']));
+});
+
+it.each([
+  ['IBM is hiring.', 'IBM'],
+  ['SAP is hiring.', 'SAP'],
+  ['AMD is hiring.', 'AMD'],
+  ['TCS is hiring.', 'TCS'],
+  ['NVIDIA is hiring.', 'NVIDIA'],
+  ['eBay is hiring.', 'eBay'],
+  ['FreechargeBiz is hiring.', 'FreechargeBiz'],
+  ['Oasis.io is hiring.', 'Oasis.io'],
+  ['Chai-found is hiring.', 'Chai-found'],
+  ['A&B Labs is hiring.', 'A&B Labs'],
+  ['North Labs Inc. is hiring.', 'North Labs Inc.'],
+  ['News update. NVIDIA is hiring.', 'NVIDIA'],
+  ['Hiring at Oasis.io.', 'Oasis.io'],
+  ['We are hiring at North-East Labs for our engineering team.', 'North-East Labs'],
+])('extracts the hiring company from %s', (text, company) => {
+  expect(extractHiringCompany(text, { text })?.value).toBe(company);
+});
+
+it.each(['Sample is hiring@example.com', 'Sample is hiring.example', 'Sample is hiring/path'])(
+  'does not treat %s as a hiring statement', text => {
+    expect(extractHiringCompany(text, { text })?.value).toBeUndefined();
+  },
+);

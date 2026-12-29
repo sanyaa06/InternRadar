@@ -15,7 +15,7 @@ it('switches Radar controls with tab activation and same-tab URL updates', async
   vi.stubGlobal('fetch', vi.fn(async () => Response.json({ status: 'ok' })));
   vi.stubGlobal('browser', {
     storage: { local: { get: async () => ({}) }, onChanged: event },
-    runtime: { onMessage: event },
+    runtime: { onMessage: event, getURL: (path: string) => `chrome-extension://fixture${path}` },
     tabs: { query: async () => [active], sendMessage, onActivated: activated, onUpdated: updated, onRemoved: event },
   });
   const container = document.createElement('div');
@@ -54,6 +54,10 @@ it('switches Radar controls with tab activation and same-tab URL updates', async
     expect(container.textContent).toContain('Pick a post');
     expect(container.textContent).toContain('Automatic AI enrichment');
     expect(sendMessage).toHaveBeenCalledWith(active.id, { type: 'PING_LINKEDIN_CONTENT' });
+    await navigate('chrome-extension://fixture/workspace.html?page=Today', true);
+    expect(container.textContent).toContain('InternRadar workspace');
+    expect(container.textContent).not.toContain('Bookmark page');
+    expect(container.textContent).not.toContain('Capture post');
   } finally {
     await act(async () => { root.unmount(); });
     vi.unstubAllGlobals();

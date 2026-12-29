@@ -208,15 +208,15 @@ def topic_match(intent, text):
             return Match(min(99, 90 + 3 * len(direct) + len(related)), "direct", direct + related)
         if related:
             return Match(min(81, 66 + 4 * len(related)), "related", related)
-        return None
+        return Match(60, "exploratory", []) if intent.get("exploratory") else None
     found = [word for word in words if has(text, word)]
     if words:
         if len(found) < math.ceil(.75 * len(words)):
-            return None
+            return Match(60, "exploratory", []) if intent.get("exploratory") else None
         return Match(86 if len(found) == len(words) else 64, "direct" if len(found) == len(words) else "weak", found)
     if intent["mandatory"].keys() - {"exclude"}:
         return Match(60, "constraint match", [])
-    return None
+    return Match(60, "exploratory", []) if intent.get("exploratory") else None
 
 
 def as_date(value):

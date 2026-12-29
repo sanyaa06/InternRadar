@@ -7,6 +7,7 @@ import { applications, APPLICATION_STORAGE_KEY, applicationLink, blankApplicatio
 import { addDays, applicationIndicators, filterApplications, fromOpportunity, localDate, type ApplicationFilters } from '@/src/storage/applicationViews';
 import { DataTable } from '@/src/ui/Primitives';
 import { gmailMessages, outreachDrafts, type GmailMessage, type OutreachDraft } from '@/src/storage/outreach';
+import { observeResume } from '@/src/storage/resume';
 
 const categories = ['Internship', 'Job', 'Cold outreach', 'Referral', 'Other'] as const;
 const statusOptions = APPLICATION_STATUSES.map(value => <option key={value}>{value}</option>);
@@ -126,6 +127,10 @@ export function ApplicationEditor({ records, opportunity, record, initialDraft, 
   const [error, setError] = useState('');
   const [duplicate, setDuplicate] = useState(false);
   const [notice, setNotice] = useState('');
+  const [resumeVersion, setResumeVersion] = useState<string>();
+  useEffect(() => {
+    if (typeof indexedDB !== 'undefined') return observeResume(value => setResumeVersion(value?.version));
+  }, []);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [activity, setActivity] = useState<typeof MANUAL_ACTIVITIES[number]>('Follow-up sent');
   const [activityNote, setActivityNote] = useState('');
@@ -200,6 +205,7 @@ export function ApplicationEditor({ records, opportunity, record, initialDraft, 
           <label>Method<select value={draft.method ?? ''} onChange={event => patch({ method: (event.target.value || undefined) as ApplicationDraft['method'] })}><option value="">Unspecified</option>{APPLICATION_METHODS.map(value => <option key={value}>{value}</option>)}</select></label>
           <label>Status<select value={draft.status} onChange={event => patch({ status: event.target.value as Application['status'] })}>{statusOptions}</select></label>
           <label>Resume version<input list="application-resume-versions" value={draft.resumeVersion ?? ''} onChange={event => patch({ resumeVersion: event.target.value })} /></label>
+          {resumeVersion && <button type="button" className="secondary-button" onClick={() => patch({ resumeVersion })}>Use current resume version</button>}
           <datalist id="application-resume-versions">{versionLabels.map(label => <option key={label} value={label} />)}</datalist>
           {dateFields.map(([key, label]) => <label key={key}>{label}<input type={key === 'interviewAt' ? 'datetime-local' : 'date'} value={draft[key] ?? ''} onChange={event => patch({ [key]: event.target.value })} /></label>)}
         </div>

@@ -298,13 +298,13 @@ def test_knit_report_keeps_facts_and_rejects_business_advice_stack_guesses_and_l
     assert "engineering lead" in next(item["text"] for item in fallback if item["section"] == "outreach")
 
 
-def test_student_prompt_and_approved_project_skill_connection():
+def test_neutral_prompt_and_approved_project_skill_connection():
     evidence = [{"id": "S1", "quote": "Knit offers API integrations.", "fields": ["description"]}]
     profile = "I built Campus Sync in FastAPI for a course."
     for excerpt in ("", profile):
         prompt = compact_prompt("Quick", evidence, excerpt, [])
-        assert "computer science student" in prompt and "speculative internship outreach" in prompt
-        assert "engineering lead" in prompt and "undergraduate tasks" in prompt
+        assert "exploring career opportunities" in prompt and "computer science student" not in prompt
+        assert "engineering lead" in prompt and "small integration prototype" in prompt
         assert "Avoid sales" in prompt and "leave MCP unexpanded" in prompt
     assert "named project or skill" in compact_prompt("Quick", evidence, profile, [])
     generation = Generation(items=[{"section": "profile_matches", "text":

@@ -1,3 +1,4 @@
+import { LINKEDIN_CAPTURE_PATHS } from '@/src/utils/picker';
 import theme from '@/src/ui/denim-espresso.css?raw';
 import inlineCaptureStyles from '@/src/ui/inline-capture.css?raw';
 import {
@@ -22,13 +23,8 @@ interface InternRadarWindow extends Window {
 }
 
 export default defineContentScript({
-  matches: [
-    'https://www.linkedin.com/feed/*',
-    'https://www.linkedin.com/search/*',
-    'https://www.linkedin.com/posts/*',
-    'https://www.linkedin.com/in/*',
-    'https://www.linkedin.com/jobs/*',
-  ],
+  matches: ['www.linkedin.com', 'linkedin.com'].flatMap(host =>
+    LINKEDIN_CAPTURE_PATHS.flatMap(path => [`https://${host}/${path}`, `https://${host}/${path}/*`])),
   runAt: 'document_idle',
   main(ctx) {
     const state = window as InternRadarWindow;

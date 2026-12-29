@@ -76,6 +76,7 @@ def test_identity_and_evidence_history(store):
 
 
 def test_signal_freshness_and_ranking(store):
+    store.preferences(Preferences(interests=["backend"], locations=["Bengaluru"]))
     today = now().isoformat()
     old = (now() - timedelta(days=90)).isoformat()
     candidate = Candidate("one", "Cedar", "https://news.example/one", "We are hiring backend interns.", "https://cedar.example",

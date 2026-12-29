@@ -12,13 +12,19 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.config import settings
+from app.services.company_evidence import is_product_lead
+from app.services.radar_agent import AgentLedger, RadarGraph, ai_preflight, approved_context, context_fingerprint, local_discovery_plan, provider_ai_allowances, radar_ai_allowances
+from app.services.daily_radar import RadarSettings, RadarStore, TrackerSignal, schedule, next_schedule, select_shortlist, contribution_report
+from app.services.job_boards import BoardStore, POLICIES, CACHE_HOURS, board_reference
+from app.services.company_relationships import CompanyRelationship
+from app.services.company_category import CompanyCategory
 from app.services.discovery import DiscoveryStore, Preferences, digest, manual_key, now
 from app.services.research_profile import Profile
-from app.services.company_research import Budget, ResearchOptions, ResearchService, evidence_snapshot
+from app.services.company_research import Budget, ResearchOptions, ResearchService, career_research_sections, evidence_snapshot, evidence_based_suggestions
 from app.services.company_grounding import public_config
 from app.providers.research import ResearchProviderError, endpoints
 from app.services.discovery_assisted import suggest_passages
@@ -26,14 +32,15 @@ from app.services.discovery_sources import Candidate, FetchLimits, ShowHN, Sourc
 from app.services.discovery_intent import EXPANSION_VERSION, normalize
 from app.services.discovery_search import candidate_match, company_matches, query_limit, search_definition, search_result_view, targeted_catalog, web_batches
 from app.services.discovery_web import configured_providers
-from app.services.discovery_catalog import CATALOG, FEED, PROVIDER, CatalogSearch, FundingRSS, catalog_candidates, generate_queries, retrieve
+from app.services.discovery_catalog import CATALOG, FEED, GRANTS_FEED, PROVIDER, CatalogSearch, FundingRSS, catalog_candidates, generate_queries, retrieve
 
-CHANNEL_SOURCES = {"search": PROVIDER, "event": "aipost-funding", "directory": "aipost-directory", "community": "show-hn"}
+BOARD_PROVIDER_IDS = tuple(POLICIES)
+CHANNEL_SOURCES = {"search": PROVIDER, "event": "aipost-funding", "directory": "aipost-directory", "community": "show-hn", "grants": "aipost-grants"}
 
 
 class ScanOptions(BaseModel):
     mode: Literal["quick", "balanced", "deep"] | None = None
-    channels: list[Literal["search", "event", "directory", "community"]] | None = Field(None, max_length=4)
+    channels: list[Literal["search", "event", "directory", "community", "grants"]] | None = Field(None, max_length=5)
     query: str | None = Field(None, max_length=220)
     refresh: bool = False
 
@@ -53,6 +60,13 @@ settings_router = APIRouter(prefix="/api/v1", tags=["research settings"], depend
 store = DiscoveryStore(os.getenv("INTERNRADAR_DISCOVERY_DB", str(Path(settings.cache_db).with_name("internradar-discovery.sqlite3"))))
 
 
+class CapturedAuthor(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    headline: str | None = Field(None, max_length=240)
+    employer: str | None = Field(None, max_length=120)
+    profile: str | None = Field(None, max_length=1000)
+
+
 class ManualCompany(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     source_url: str = Field(max_length=1000)
@@ -67,6 +81,7 @@ class ManualCompany(BaseModel):
     founded: int | None = Field(None, ge=1800, le=2100)
     founder: str | None = Field(None, max_length=160)
     remote: str | None = Field(None, max_length=100)
+    captured_author: CapturedAuthor | None = None
 
     @field_validator("source_url", "website")
     @classmethod
@@ -105,13 +120,17 @@ class ImportBatch(BaseModel):
     records: list[ManualCompany] = Field(min_length=1, max_length=100)
 
 
-async def execute(run, adapter: SourceAdapter | None = None, options: ScanOptions | None = None):
+async def execute(run, adapter: SourceAdapter | None = None, options: ScanOptions | None = None, radar_budget=None):
     async def scan():
         preferences = store.preferences()
         mode = (options.mode if options else None) or preferences.mode
         search_limit, company_limit, document_limit = MODE_LIMITS[mode]
         channels = ["community"] if adapter else list(dict.fromkeys(
             options.channels if options and options.channels is not None else preferences.channels))[:preferences.max_sources]
+        source_choices = store.source_choices()
+        if not adapter and not (options and options.channels is not None) and source_choices.get("aipost-grants", False):
+            channels = list(dict.fromkeys([*channels, "grants"]))
+        channels = [channel for channel in channels if source_choices.get(CHANNEL_SOURCES[channel], True)]
         query = options.query.strip() if options and options.query else ""
         if query and not run.get("search_id"):
             store.attach_search(run, search_definition(query, query_limit(query, search_limit, preferences.search_budget)))
@@ -228,15 +247,15 @@ async def execute(run, adapter: SourceAdapter | None = None, options: ScanOption
                                      CatalogSearch(catalog).search(directory_query, company_limit, set()))
                         candidates = [Candidate(**(asdict(item) | {"query": None})) for item in directory]
                     else:
-                        feed_key = digest("aipost-funding-v3", catalog_version)
+                        feed_key = digest("aipost-funding-v3" if channel == "event" else "aipost-grants-v1", catalog_version)
                         feed_stamp, cached_feed = (None, None) if refresh else store.cache_snapshot(feed_key, preferences.cache_hours)
                         if cached_feed is None:
-                            body = await retrieve(FEED, preferences.catalog_max_bytes, preferences.timeout_seconds)
+                            body = await retrieve(GRANTS_FEED if channel == "grants" else FEED, preferences.catalog_max_bytes, preferences.timeout_seconds)
                             feed_stamp = now().isoformat()
                             cache_state = "live"
                             run["downloads"] += 1
                             run["retrieved_bytes"] += len(body)
-                            candidates = FundingRSS.parse(body, catalog, 50)
+                            candidates = FundingRSS.parse(body, catalog, 50, grants=channel == "grants")
                             store.discovery_cache(feed_key, preferences.cache_hours, [asdict(item) for item in candidates])
                         else:
                             cache_state = "cached"
@@ -269,7 +288,9 @@ async def execute(run, adapter: SourceAdapter | None = None, options: ScanOption
             store.update_run(run)
         if search:
             external = await web_batches(store, run, search, options, preferences, limits, channels,
-                                         variants_cap=query_limit(search["original"], search_limit, preferences.search_budget), catalog=catalog or ())
+                                         variants_cap=query_limit(search["original"], search_limit, preferences.search_budget),
+                                         catalog=catalog or (), radar_budget=radar_budget,
+                                         disabled_sources={source for source, enabled in source_choices.items() if not enabled})
             batches = {**external, **batches}
             store.update_run(run)
         web_created = {}
@@ -294,10 +315,17 @@ async def execute(run, adapter: SourceAdapter | None = None, options: ScanOption
                     local_companies.add(company_id)
                 run["signals"] += count
                 run["duplicates"] += int(duplicate)
+                state = run["channels"][next((channel for channel, identifier in CHANNEL_SOURCES.items() if identifier == source), source)]
+                state["accepted"] = state.get("accepted", 0) + 1
+                state["duplicates"] = state.get("duplicates", 0) + int(duplicate)
+                if source not in {"tavily", "gdelt-doc"}:
+                    state["new_companies"] = state.get("new_companies", 0) + int(created)
                 store.update_run(run)
         for source in ("tavily", "gdelt-doc"):
             if source in run["channels"]:
                 run["channels"][source]["web_only_new_companies"] = len(web_created.get(source, set()) - local_companies)
+        if adapter is None:
+            await refresh_known_boards(run, source_choices)
         if search:
             company_matches(store, run, search, provenance)
         state_list = list(run["channels"].values())
@@ -322,6 +350,91 @@ async def execute(run, adapter: SourceAdapter | None = None, options: ScanOption
         store.update_run(run)
 
 
+async def refresh_known_boards(run, choices):
+    boards = BoardStore(store)
+    instant = now()
+    count = 0
+    for row in boards.rows():
+        provider = row["provider"]
+        if not choices.get(provider, False):
+            continue
+        if row["attempted"] and datetime.fromisoformat(row["attempted"]) > instant - timedelta(hours=CACHE_HOURS):
+            continue
+        if count >= 3:
+            break
+        if count:
+            await asyncio.sleep(1)
+        counts = await boards.refresh(row["company"], instant)
+        if not counts:
+            continue
+        count += counts.get("requests", 0)
+        state = run["channels"].setdefault(provider, {"status": "completed", "boards": 0, "requests": 0, "candidates": 0})
+        if provider not in run["sources"]:
+            run["sources"].append(provider)
+        state["boards"] += 1
+        for key in ("retrieved", "accepted", "duplicates", "rejected", "requests", "cache_hits"):
+            state[key] = state.get(key, 0) + counts.get(key, 0)
+        if error := counts.get("error"):
+            state.update(status="partial", error=error)
+            run["errors"].append(f"{provider} board refresh failed ({error})")
+        store.record_source(provider, counts.get("error"))
+
+
+class BoardRegistration(BaseModel):
+    url: str = Field(max_length=400)
+
+
+@router.put("/companies/{company_id}/relationships")
+def add_company_relationship(company_id: str, relationship: CompanyRelationship):
+    find(store.companies(company_id))
+    store.add_relationship(company_id, relationship)
+    return find(store.companies(company_id))
+
+
+@router.put("/companies/{company_id}/job-board")
+def register_job_board(company_id: str, payload: BoardRegistration):
+    find(store.companies(company_id))
+    try:
+        board = board_reference(payload.url)
+        BoardStore(store).register(company_id, board)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return find(store.companies(company_id))
+
+
+@router.put("/source-management/{source_id}")
+def set_managed_source(source_id: str, payload: Toggle):
+    if source_id not in {*CHANNEL_SOURCES.values(), "tavily", "gdelt-doc", *BOARD_PROVIDER_IDS}:
+        raise HTTPException(404, "Unknown automated discovery source.")
+    store.set_source_choice(source_id, payload.enabled)
+    return source_management()
+
+
+@router.get("/source-management")
+def source_management():
+    choices = store.source_choices()
+    recent = store.runs(limit=30)
+    status = {item["id"]: item for item in store.source_status()}
+    boards = BoardStore(store).rows()
+    contributions = RadarStore(store).source_counts()
+    results = []
+    for source in dict.fromkeys([*CHANNEL_SOURCES.values(), "tavily", "gdelt-doc", *BOARD_PROVIDER_IDS]):
+        key = next((channel for channel, value in CHANNEL_SOURCES.items() if value == source), source)
+        snapshots = [run["channels"][key] for run in recent if key in run.get("channels", {})]
+        latest = snapshots[0] if snapshots else {}
+        automated_board = source in BOARD_PROVIDER_IDS
+        available = bool(configured_providers()[source]) if source in {"tavily", "gdelt-doc"} else True
+        results.append(status.get(source, {"id": source, "name": source.title()}) | {
+            "enabled": choices.get(source, not automated_board and source != "aipost-grants"), "available": available,
+            "diagnostics": latest,
+            "contributions": contributions.get(source, 0),
+            "credits": latest.get("requests") if source == "tavily" else 0,
+            "boards": sum(row["provider"] == source for row in boards) if automated_board else None,
+            "policy_url": POLICIES.get(source),
+        })
+    return results
+
+
 def start(check_community=True, search=None):
     source = next(item for item in store.source_status() if item["id"] == "show-hn")
     last = source.get("last_attempt")
@@ -333,9 +446,302 @@ def start(check_community=True, search=None):
         raise HTTPException(409, "A discovery scan is already running.") from None
 
 
+def manual_search_allowance():
+    prefs = store.preferences()
+    choices = store.source_choices()
+    if not (configured_providers().get("tavily") and choices.get("tavily", True)):
+        return 0
+    usage = store.provider_usage("tavily")
+    return max(0, min(3, prefs.search_budget, prefs.web_daily_budget - usage["day"], prefs.web_monthly_budget - usage["month"]))
+
+
+def radar_provider_status():
+    service = ResearchService(store)
+    provider_status = {}
+    for provider, endpoint in endpoints().items():
+        usage = service.usage(provider)
+        provider_status[provider] = {"allowances": provider_ai_allowances(usage), "model": endpoint.model if endpoint.enabled else None,
+                                     "remaining_requests": max(0, usage["budget"]["requests"] - usage["requests"]),
+                                     "remaining_tokens": max(0, usage["budget"]["tokens"] - usage["reserved_or_reported"]),
+                                     "cooldown_until": usage["cooldown_until"]}
+    return provider_status
+
+
+
+def radar_provider_consent(config, excerpt):
+    fingerprint = context_fingerprint(excerpt)
+    return {"gemini": bool(excerpt and config.approved_context == fingerprint),
+            "groq": bool(excerpt and config.groq_approved_context == fingerprint)}
+
+
+def radar_state():
+    radar = RadarStore(store)
+    config = radar.config()
+    instant = now()
+    day, _, _ = schedule(config, instant)
+    shortlist = radar.read(day)
+    companies = store.companies()
+    products = [{key: company.get(key) for key in ("id", "name", "description", "source_url", "entity_type")}
+                for company in companies if not company["dismissed"] and is_product_lead(company)]
+    if shortlist:
+        if shortlist["status"] == "running" and instant - datetime.fromisoformat(shortlist["started"]) > timedelta(minutes=6):
+            shortlist["status"] = "interrupted"
+        active = {company["id"]: company for company in companies if not company["dismissed"] and not company.get("radar_quarantine") and
+                  company.get("entity_type", "company") == "company"}
+        shortlist["recommendations"] = [row | {key: active[row["id"]][key] for key in ("watchlist", "category", "maturity")}
+                                        for row in shortlist["recommendations"] if row["id"] in active]
+    with store.connect() as db:
+        archive = [dict(row) | {"recommendations": json.loads(row["recommendations"])} for row in db.execute(
+            "SELECT generated,recommendations FROM daily_radar_archive WHERE day=? ORDER BY generated DESC LIMIT 5", (day,))]
+    agent = AgentLedger(store)
+    active = agent.latest(day) if radar_engine() == "langgraph" else None
+    context = approved_context(store.profile())
+    consent = radar_provider_consent(config, context)
+    usage = agent.daily_usage(day)
+    ai_allowances = radar_ai_allowances(usage, config, day)
+    provider_status = radar_provider_status()
+    return {"settings": config.model_dump(exclude={"approved_context", "groq_approved_context"}), "day": day, "shortlist": shortlist,
+            "last_generated": radar.last_generated(), "next_run": next_schedule(config, instant, shortlist),
+            "engine": radar_engine(), "agent": active, "usage": usage,
+            "ai_allowances": ai_allowances, "manual_ai_estimate": ai_preflight(config, ai_allowances, provider_status, consent), "previous_shortlists": archive, "emerging_products": products[:10],
+            "search_remaining": manual_search_allowance(),
+            "search_usage": radar.search_usage(day),
+            "automatic_search_remaining": radar.remaining(day, config.tavily_cap),
+            "career_excerpt": context, "excerpt_hash": context_fingerprint(context),
+            "consent_current": bool(context and config.approved_context == context_fingerprint(context)),
+            "provider_status": provider_status,
+            "provider_consent": consent}
+
+
+async def refresh_radar_library(radar, config, day, profile, *, queries=None, started=None, cancelled=None, fresh=False, manual_start=None, manual_cap=3):
+    """Run the shared discovery workflow before the local recommendation pass."""
+    c = profile.career
+    prefs = store.preferences()
+    fields = [*(c.interests or prefs.interests)[:2], *profile.roles[:1], *profile.industries[:1],
+              *(c.cities or c.countries or prefs.locations)[:1]]
+    topic = (" ".join(fields) + " startups").strip() if fields else "early stage startups"
+    run = start(check_community=False)
+    if started:
+        started(run["id"])
+    if queries:
+        topic = queries[0]
+    history = radar.history(day, config.cooldown_days)
+    library = store.companies()
+    prior = select_shortlist(library, radar.tracker(), config, now(), profile, history)
+    use_web = len(prior) < 10
+    candidates = sorted((company for company in library if not company.get("website") and not company["dismissed"]
+                         and company.get("technical_fit")), key=lambda company: -company["score"])
+    # Address missing official identity first. Keep one broad query for sparse coverage.
+    checks = [f'{company["name"][:100]} {company.get("location", "") or ""} official company website'
+              for company in candidates[:2]]
+    if fresh:
+        run["radar_fresh_web"] = True
+    if use_web or queries:
+        run["radar_web_queries"] = queries or [*dict.fromkeys(checks), topic[:220]]
+    cap = config.tavily_cap if manual_start is None else manual_cap
+    await execute(run, options=ScanOptions(mode="balanced", query=topic[:220]),
+                  radar_budget=(lambda: (use_web or bool(queries)) and not (cancelled and cancelled())
+                                and radar.remaining(day, cap, manual_start) > 0,
+                                lambda: radar.charge(day, cap, manual_start)))
+    return run
+
+
+async def generate_radar(radar, config, day, *, manual_cap=None):
+    profile = store.profile()
+    run = None
+    status = "completed"
+    try:
+        flags = {"manual_start": radar.search_usage(day)["manual"], "manual_cap": manual_cap} if manual_cap is not None else {}
+        run = await refresh_radar_library(radar, config, day, profile, **flags)
+        status = "completed" if run["status"] == "completed" else "partial"
+    except Exception:
+        status = "partial"
+    rows = select_shortlist(store.companies(), radar.tracker(), config, now(), profile,
+                            radar.history(day, config.cooldown_days))
+    radar.finish(day, now(), status, rows, run["id"] if run else None)
+
+
+def radar_engine():
+    return "legacy" if os.getenv("DAILY_RADAR_ENGINE") == "legacy" else "langgraph"
+
+
+async def dispatch_radar(radar, config, day, mode=None, *, resume=False, action="generate", repeat=False, manual_cap=None, origin=None):
+    async def legacy():
+        if action == "generate":
+            flags = {"manual_cap": manual_cap} if manual_cap is not None else {}
+            await generate_radar(radar, config, day, **flags)
+            return
+        profile = store.profile()
+        run = None
+        companies = store.companies()
+        status = "completed"
+        if action == "discover":
+            previous = [record["query"] for record in store.queries(12) if record["provider"] == "tavily"]
+            queries = local_discovery_plan(profile, store.preferences(), day, previous)["planned_queries"]
+            if queries:
+                try:
+                    run = await refresh_radar_library(radar, config, day, profile, queries=queries, fresh=True,
+                                                      manual_start=radar.search_usage(day)["manual"], manual_cap=manual_cap)
+                except HTTPException:
+                    status = "partial"
+            companies = [company for company in store.companies()
+                         if run and company["id"] in store.new_company_ids(run["id"])]
+        rows = select_shortlist(companies, radar.tracker(), config, now(), profile,
+                                radar.history(day, config.cooldown_days), day=day,
+                                all_time=radar.history(day), allow_repeat=repeat)
+        radar.finish(day, now(), status, rows, run["id"] if run else None)
+
+    if radar_engine() == "legacy":
+        await legacy()
+        return
+
+    async def retrieve(date_key, queries, started, cancelled, *, fresh=False, manual_start=None, manual_cap=3):
+        flags = {"fresh": fresh, "manual_start": manual_start, "manual_cap": manual_cap} if manual_start is not None else {}
+        return await refresh_radar_library(radar, config, date_key, store.profile(),
+                                           queries=queries, started=started, cancelled=cancelled, **flags)
+
+    graph = RadarGraph(store, radar, retrieve)
+    try:
+        await graph.run(day, mode or config.mode, resume=resume, action=action, repeat=repeat, manual_cap=manual_cap, origin=origin)
+    except (ImportError, OSError):
+        if not resume:
+            # Graph initialization failed before external work.
+            ledger = AgentLedger(store)
+            identifier = ledger.create(day, mode or config.mode, origin or "scheduled")
+            await legacy()
+            ledger.diagnostic(identifier, radar.read(day)["status"],
+                              {"mode": "eco", "fallback": "Local graph initialization was unavailable"})
+
+
+async def scheduled_radar():
+    radar = RadarStore(store)
+    config = radar.config()
+    instant = now()
+    day, due, target = schedule(config, instant)
+    if radar_engine() == "langgraph":
+        for candidate in (day, (datetime.fromisoformat(day).date() - timedelta(days=1)).isoformat()):
+            active = AgentLedger(store).latest(candidate)
+            if active and active["status"] == "running":
+                await dispatch_radar(radar, config, candidate, active["mode"], resume=True)
+                return
+    if not config.enabled:
+        return
+    if not due:
+        latest_due = target - timedelta(days=1)
+        if not config.enabled_since or config.enabled_since > latest_due:
+            return
+        day = latest_due.date().isoformat()
+    recent = store.runs(limit=1)
+    if recent and recent[0]["status"] == "running":
+        return
+    if radar.claim(day, instant, "scheduled"):
+        await dispatch_radar(radar, config, day)
+
+
+@router.get("/daily-radar/summary")
+def daily_radar_summary():
+    radar = RadarStore(store)
+    day, _, _ = schedule(radar.config(), now())
+    shortlist = radar.read(day)
+    if not shortlist:
+        return {"count": 0, "running": False}
+    eligible = {company["id"] for company in store.companies()
+                if not company["dismissed"] and company.get("entity_type", "company") == "company"}
+    return {"count": sum(row["id"] in eligible for row in shortlist["recommendations"]),
+            "running": shortlist["status"] == "running"}
+
+
+@router.get("/daily-radar")
+def get_daily_radar():
+    return radar_state()
+
+
+@router.put("/daily-radar/settings")
+def set_daily_radar_settings(payload: RadarSettings):
+    RadarStore(store).config(payload, now())
+    return radar_state()
+
+
+@router.put("/daily-radar/tracker")
+def sync_daily_radar_tracker(payload: list[TrackerSignal] = Body(max_length=5000)):
+    RadarStore(store).tracker(payload)
+    return {"ok": True}
+
+
+class RadarConsent(BaseModel):
+    provider: Literal["gemini", "groq"] = "gemini"
+    excerpt_hash: str | None = Field(None, max_length=64)
+
+
+@router.put("/daily-radar/consent")
+def set_radar_consent(payload: RadarConsent):
+    excerpt = approved_context(store.profile())
+    if payload.excerpt_hash and (not excerpt or context_fingerprint(excerpt) != payload.excerpt_hash):
+        raise HTTPException(409, "Career excerpt changed. Review it again before approving.")
+    RadarStore(store).approve(payload.excerpt_hash, payload.provider)
+    return radar_state()
+
+
+@router.post("/daily-radar")
+def start_daily_radar(background: BackgroundTasks, refresh: bool = False,
+                      action: Literal["generate", "refresh", "discover"] | None = None, repeat: bool = False,
+                      max_credits: int | None = Query(None, ge=0, le=3),
+                      mode: Literal["eco", "smart", "deep"] | None = None, require_ai_consent: bool = False):
+    radar = RadarStore(store)
+    config = radar.config()
+    instant = now()
+    day, _, _ = schedule(config, instant)
+    action = action or ("refresh" if refresh else "generate")
+    if require_ai_consent and action != "refresh" and (mode or config.mode) != "eco":
+        excerpt = approved_context(store.profile())
+        consent = radar_provider_consent(config, excerpt)
+        if not any(consent.values()):
+            raise HTTPException(409, "Approve the current career excerpt for an AI provider, or continue in Eco.")
+        budgets = radar_ai_allowances(AgentLedger(store).daily_usage(day), config, day)
+        estimate = ai_preflight(config, budgets, radar_provider_status(), consent)
+        if not estimate["max_attempts"]:
+            raise HTTPException(409, " ".join([*estimate["warnings"], "You can continue in Eco."]))
+
+    manual_cap = manual_search_allowance() if action in {"discover", "generate"} else None
+    if manual_cap is not None and max_credits is not None:
+        manual_cap = min(manual_cap, max_credits)
+    if action == "discover" and not manual_cap:
+        raise HTTPException(409, "Fresh discovery needs an enabled Tavily provider with search credits remaining. You can refresh from the saved library.")
+    active = AgentLedger(store).latest(day) if radar_engine() == "langgraph" else None
+    if (not active or active["status"] not in {"running", "paused"}) and radar.claim(day, instant, "refresh" if action != "generate" else "generate"):
+        mode = mode or config.mode
+        background.add_task(dispatch_radar, radar, config, day, mode, action=action, repeat=repeat, manual_cap=manual_cap, origin="manual")
+    return radar_state()
+
+
+@router.post("/daily-radar/cancel")
+def cancel_daily_radar():
+    radar = RadarStore(store)
+    day, _, _ = schedule(radar.config(), now())
+    agent = AgentLedger(store)
+    active = agent.latest(day)
+    if active and active["status"] == "running":
+        agent.cancel(active["id"])
+    return radar_state()
+
+
+@router.post("/daily-radar/resume")
+def resume_daily_radar(background: BackgroundTasks):
+    radar = RadarStore(store)
+    config = radar.config()
+    day, _, _ = schedule(config, now())
+    active = AgentLedger(store).latest(day)
+    if radar_engine() == "langgraph" and active and active["status"] in {"paused", "running"}:
+        if active["status"] == "paused":
+            radar.resume(day, now())
+        background.add_task(dispatch_radar, radar, config, day, active["mode"], resume=True)
+    return radar_state()
+
+
 async def scheduler():
     while True:
         try:
+            await scheduled_radar()
             preferences = store.preferences()
             recent = store.runs(limit=1)
             if preferences.scheduled and (
@@ -346,6 +752,21 @@ async def scheduler():
         except (HTTPException, sqlite3.Error):
             pass
         await asyncio.sleep(60)
+
+
+@router.post("/companies/{company_id}/contribution")
+def company_contribution(company_id: str):
+    company = find(store.companies(company_id))
+    evidence = evidence_snapshot(company)
+    profile = store.profile()
+    key = digest("contribution-v1", company_id, json.dumps(evidence, sort_keys=True),
+                 str(company["confirmed_internship"]), profile.model_dump_json())
+    report = store.discovery_cache(key, 48)
+    if report is not None:
+        return report | {"cached": True}
+    report = contribution_report(company, profile, evidence, evidence_based_suggestions(evidence, []))
+    store.discovery_cache(key, 48, report)
+    return report | {"cached": False}
 
 
 @router.get("/sources")
@@ -444,7 +865,7 @@ def companies(q: str = Query("", max_length=160), watchlist: bool = False, dismi
               internship: bool = False, limit: int = Query(25, ge=1, le=100), offset: int = Query(0, ge=0),
               review: bool = False, search_id: str | None = Query(None, max_length=40), new_run_id: str | None = Query(None, max_length=40),
               sort: str | None = Query(None, pattern="^(relevance|search_priority|score|recent|freshness|name|technical_fit|opportunity_signals|outreach_suitability)$"), location: str = Query("", max_length=80),
-              stage: str = Query("", max_length=80), min_score: int = Query(0, ge=0, le=100), researched: bool = False):
+              stage: str = Query("", max_length=80), min_score: int = Query(0, ge=0, le=100), researched: bool = False, category: CompanyCategory | None = None):
     preferences = store.preferences()
     query = q.strip().casefold()
     if search_id and new_run_id:
@@ -491,8 +912,29 @@ def companies(q: str = Query("", max_length=160), watchlist: bool = False, dismi
             bool(preferences.prioritize_lesser_known and item.get("size") and item["size"] <= preferences.max_team_size),
             item["first_seen"],
         ), reverse=True)
-    return {"total": len(rows), "items": [{key: value for key, value in item.items() if key != "evidence"}
+    counts = {}
+    for item in rows:
+        counts[item["category"]] = counts.get(item["category"], 0) + 1
+    if category:
+        rows = [item for item in rows if item["category"] == category]
+    return {"category_counts": counts, "total": len(rows), "items": [{key: value for key, value in item.items() if key != "evidence"}
                                           for item in rows[offset:offset + limit]], "offset": offset}
+
+
+class CategoryOverride(BaseModel):
+    category: CompanyCategory | None = None
+
+
+@router.put("/companies/{company_id}/category")
+def set_company_category(company_id: str, payload: CategoryOverride):
+    if not store.set_company_category(company_id, payload.category):
+        raise HTTPException(404, "Company not found")
+    return find(store.companies(company_id))
+
+
+@router.get("/company-categories")
+def company_categories():
+    return {company["id"]: company["category"] for company in store.companies()}
 
 
 @router.post("/companies/import", status_code=201)
@@ -520,6 +962,22 @@ def import_company(payload: ManualCompany):
         created = False
     else:
         company_id, created, _, _ = store.upsert("manual", candidate)
+    if author := payload.captured_author:
+        from app.services.professional_contacts import ContactStore, clean_person_name, person, profile_url, valid_name
+
+        source = urlsplit(payload.source_url)
+        name = clean_person_name(author.name)
+        if valid_name(name) and (source.hostname or "").removeprefix("www.") == "linkedin.com" and source.path.startswith(("/feed/update/", "/posts/")):
+            profile = profile_url(author.profile) if author.profile else None
+            same_employer = bool(author.employer and normalize(author.employer) == normalize(payload.name))
+            quote = f"{name} authored this captured post."
+            if same_employer and author.headline:
+                quote += f" Captured headline: {author.headline}."
+            lead = person(name, author.headline or "" if same_employer else "", quote, payload.source_url,
+                          profiles=(profile,) if profile else (), published=payload.published.isoformat() if payload.published else None)
+            lead["origin"] = "Captured hiring-post author"
+            lead["role_status"] = lead["evidence"][0]["status"] = "Unconfirmed"
+            ContactStore(store).persist(company_id, [lead], [])
     company = find(store.companies(company_id))
     return company | {"id": company_id, "created": created}
 
@@ -592,13 +1050,35 @@ def notes(company_id: str, payload: Notes):
 @settings_router.get("/profile")
 def technical_profile():
     profile = store.profile()
-    return {"profile": profile, "excerpt_hash": digest(profile.research_excerpt)}
+    return {"profile": profile, "excerpt_hash": digest(profile.research_excerpt),
+            "research_sections": career_research_sections(profile)}
+
+
+class CareerUpdate(BaseModel):
+    profile: Profile
+    revision: str = Field(max_length=64)
+
+
+@settings_router.get("/career-profile")
+def career_profile():
+    profile, revision, existing = store.career_snapshot()
+    return {"profile": profile, "revision": revision, "existing": existing}
+
+
+@settings_router.put("/career-profile")
+def save_career_profile(payload: CareerUpdate):
+    try:
+        profile, revision, existing = store.career_snapshot(payload.profile, payload.revision)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"profile": profile, "revision": revision, "existing": existing}
 
 
 @settings_router.put("/profile")
 def update_profile(payload: Profile):
     profile = store.profile(payload)
-    return {"profile": profile, "excerpt_hash": digest(profile.research_excerpt)}
+    return {"profile": profile, "excerpt_hash": digest(profile.research_excerpt),
+            "research_sections": career_research_sections(profile)}
 
 
 @settings_router.get("/ai/providers")

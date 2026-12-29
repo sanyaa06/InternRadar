@@ -35,13 +35,13 @@ export function classifyLinks(draft: OpportunityDraft) {
   return [...links.values()];
 }
 
-const skillPattern = /\b(?:React(?:\.js)?|Vue(?:\.js)?|Angular(?:\.js)?|Node\.js|HTML|CSS|JavaScript|TypeScript|Responsive Design|Bootstrap|Tailwind CSS|GitHub|Git|Python|SQL|Java|Docker|AWS|Data Science|Machine Learning)\b/gi;
+const skillPattern = /\b(?:React(?:\.js)?|Vue(?:\.js)?|Angular(?:\.js)?|Node\.js|HTML|CSS|JavaScript|TypeScript|Responsive Design|Bootstrap|Tailwind CSS|GitHub|Git|Python|SQL|Core Java|Java|Spring Boot|Microservices|REST APIs?|Data structures and algorithms|DSA|Multithreading|Concurrency|System design|Distributed systems|Testing|Cloud infrastructure|Kubernetes|Docker|AWS|Data Science|Machine Learning)\b/gi;
 
 export function contextualSkills(text: string) {
   const required: FieldEvidence[] = [], preferred: FieldEvidence[] = [], mentioned: FieldEvidence[] = [];
   const groups: NonNullable<StructuredFields['skillGroups']> = [];
   for (const line of text.split(/\n|(?<=[.!?])\s+(?=[A-Z])/)) {
-    const skills = [...new Set(line.match(skillPattern) ?? [])];
+    const skills = [...new Set(line.replace(/#[\w-]+/g, '').match(skillPattern) ?? [])];
     if (!skills.length) continue;
     const optional = /preferred|nice to have|bonus|\ba plus\b/i.test(line);
     const mandatory = /required|must have|strong basics|understanding of|knowledge of|proficien/i.test(line);

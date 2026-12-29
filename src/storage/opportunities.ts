@@ -146,6 +146,13 @@ export function recaptureOpportunity(id: string, draft: OpportunityDraft): Promi
     for (const key of Object.keys(current.userCorrections)) {
       if (key in current.structured) Object.assign(refreshed.structured, { [key]: current.structured[key as keyof Opportunity['structured']] });
     }
+    if (current.linkedInAuthor?.profileSource === 'manual') {
+      refreshed.authorProfileUrl = current.authorProfileUrl;
+      refreshed.linkedInAuthor = { ...current.linkedInAuthor, ...refreshed.linkedInAuthor,
+        originalProfileVerified: false, profileSource: 'manual' };
+    }
+    if ('authorName' in current.userCorrections) refreshed.authorName = current.authorName;
+    if ('hiringCompanyName' in current.userCorrections) refreshed.companyName = current.companyName;
     if ('category' in current.userCorrections) refreshed.category = current.category;
     return refreshed;
   });

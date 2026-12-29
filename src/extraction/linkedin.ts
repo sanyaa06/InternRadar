@@ -3,18 +3,86 @@ import type { OpportunityDraft } from '@/src/types/opportunity';
 const CONFIRMED_POST_TEXT_SELECTOR = 'span[data-testid="expandable-text-box"]';
 const CONFIRMED_CONTROL_MENU_SELECTOR = 'button[aria-label^="Open control menu for post by"]';
 
-const POST_SELECTOR = [
-  CONFIRMED_POST_TEXT_SELECTOR,
-  CONFIRMED_CONTROL_MENU_SELECTOR,
-  '[data-urn^="urn:li:activity:"]',
-  '[data-urn^="urn:li:ugcPost:"]',
-  '[data-urn^="urn:li:share:"]',
-  'article[data-urn]',
-  'article[role="article"]',
-  '[role="article"]',
-  '[class*="feed-shared-update-v2"]',
-  '[class*="update-components-actor"]',
-].join(',');
+const POST_BOUNDARY = 'article, [role="article"], [data-urn^="urn:li:activity:"], [data-urn^="urn:li:ugcPost:"], [data-urn^="urn:li:share:"]';
+const EMBEDDED_POST = '.feed-shared-update-v2__update-content, .update-components-mini-update-v2, [data-test-id="reshared-post"]';
+const SOCIAL_HEADER = '.update-components-header, .feed-shared-header';
+const SOCIAL_ACTIVITY = `${SOCIAL_HEADER}, [class*="comments-comment"], [class*="social-details"], [class*="reactions"]`;
+const ACTOR = '.update-components-actor, .feed-shared-actor, .actor, [data-test-id="post-actor"]';
+
+function scoped<T extends Element = HTMLElement>(post: Element, selector: string, includeSocial = false): T[] {
+  return Array.from(post.querySelectorAll<T>(selector)).filter(element => {
+    const nested = element.closest(POST_BOUNDARY + ', ' + EMBEDDED_POST);
+    const social = element.closest(SOCIAL_ACTIVITY);
+    return (!nested || nested === post || !post.contains(nested)) && (includeSocial || !social || !post.contains(social));
+  });
+}
+
+function originalPost(post: Element) {
+  const chain = [post];
+  while (true) {
+    const child = Array.from(chain.at(-1)!.querySelectorAll(EMBEDDED_POST + ', ' + POST_BOUNDARY))
+      .find(candidate => {
+        if (!candidate.matches(EMBEDDED_POST) && !candidate.hasAttribute('data-urn') &&
+            !(candidate.querySelector(ACTOR) && candidate.querySelector(CONFIRMED_POST_TEXT_SELECTOR))) return false;
+        const parent = candidate.parentElement?.closest(EMBEDDED_POST + ', ' + POST_BOUNDARY);
+        return (!parent || parent === chain.at(-1) || !chain.at(-1)!.contains(parent)) &&
+          (!candidate.closest(SOCIAL_ACTIVITY) || !post.contains(candidate.closest(SOCIAL_ACTIVITY)));
+      });
+    if (!child) return chain;
+    chain.push(child);
+  }
+}
+
+function author(post: Element) {
+  const header = scoped(post, ACTOR)[0];
+  const menu = scoped(post, CONFIRMED_CONTROL_MENU_SELECTOR)[0];
+  const menuName = /Open control menu for post by (.+)$/i.exec(menu?.getAttribute('aria-label') ?? '')?.[1]?.trim();
+  const nameSelector = '[class*="actor__name"], [data-anonymize="person-name"]';
+  const visibleName = (element: Element | null) => {
+    const text = cleanText(element?.querySelector('[aria-hidden="true"]')?.textContent ?? element?.textContent);
+    const words = text?.split(' ') ?? [];
+    if (words.length >= 4 && words.length % 2 === 0 && words.slice(0, words.length / 2).join(' ') === words.slice(words.length / 2).join(' '))
+      return words.slice(0, words.length / 2).join(' ');
+    return text;
+  };
+  const name = visibleName(header?.querySelector(nameSelector) ?? null) ?? menuName;
+  const comparison = (value?: string) => value?.normalize('NFKC').toLocaleLowerCase();
+  const linkName = (value: string | null | undefined) => cleanText(value)
+    ?.replace(/^view (?:the )?/i, '').replace(/[’']s profile$/i, '');
+  const anchors = header ? Array.from(header.querySelectorAll<HTMLAnchorElement>('a[href]')) : [];
+  const candidates = anchors.flatMap(anchor => {
+    if (anchor.closest(SOCIAL_ACTIVITY)) return [];
+    const identity = linkedInIdentity(anchor);
+    const labels = [visibleName(anchor.querySelector(nameSelector)), visibleName(anchor),
+      linkName(anchor.getAttribute('aria-label')), linkName(anchor.querySelector('img[alt]')?.getAttribute('alt'))];
+    return identity && name && labels.some(label => comparison(label) === comparison(name)) ? [{ anchor, identity }] : [];
+  });
+  const unique = new Set(candidates.map(candidate => candidate.identity));
+  const match = unique.size === 1 ? candidates[0] : undefined;
+  const url = match?.identity;
+  return { name, profileUrl: url?.includes('/in/') ? url : undefined,
+    companyUrl: url?.includes('/company/') ? url : undefined, header, link: match?.anchor };
+}
+
+export function normalizeLinkedInProfile(value: string) {
+  const identity = linkedInIdentityUrl(value);
+  return identity?.includes('/in/') ? identity : undefined;
+}
+
+function linkedInIdentity(anchor: HTMLAnchorElement) {
+  const href = normalizedHref(anchor);
+  return href && linkedInIdentityUrl(href);
+}
+
+function linkedInIdentityUrl(value: string) {
+  try {
+    const url = new URL(value);
+    if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.port ||
+        !/^(.+\.)?linkedin\.com$/i.test(url.hostname) || !/^\/(in|company)\/[a-z0-9%_-]+(?:\/overlay\/[^/]+)?\/?$/i.test(url.pathname)) return undefined;
+    const [, kind, slug] = url.pathname.split('/');
+    return `https://www.linkedin.com/${kind}/${slug}/`;
+  } catch { return undefined; }
+}
 
 const ADVERTISEMENT_SELECTOR = '[class*="ad-banner"], [class*="sponsored"], [aria-label*="Sponsored" i], [data-test-ad], [id*="ad-"]';
 
@@ -34,7 +102,7 @@ function firstText(container: Element, selectors: string[]): string | undefined 
   return undefined;
 }
 
-function normalizedHref(anchor: HTMLAnchorElement | null): string | undefined {
+function normalizedHref(anchor: HTMLAnchorElement | null | undefined): string | undefined {
   if (!anchor?.href) return undefined;
   try {
     const url = new URL(anchor.href);
@@ -59,6 +127,7 @@ export function isAdvertisement(element: Element): boolean {
 
 export function isConfidentLinkedInPost(post: HTMLElement): boolean {
   if (isAdvertisement(post)) return false;
+  if (post.matches(POST_BOUNDARY) && scoped(originalPost(post).at(-1)!, CONFIRMED_POST_TEXT_SELECTOR).length === 1) return true;
   const textCount = post.querySelectorAll(CONFIRMED_POST_TEXT_SELECTOR).length;
   if (textCount !== 1) return false;
 
@@ -70,6 +139,17 @@ export function isConfidentLinkedInPost(post: HTMLElement): boolean {
 
 export function resolveLinkedInPost(target: Element): HTMLElement | null {
   if (isAdvertisement(target)) return null;
+  if (target.closest(SOCIAL_ACTIVITY)) return null;
+
+  const boundary = target.closest(POST_BOUNDARY);
+  if (boundary instanceof HTMLElement) {
+    const embed = boundary.closest(EMBEDDED_POST) ?? target.closest(EMBEDDED_POST);
+    let outer = embed?.parentElement?.closest(POST_BOUNDARY);
+    while (outer?.closest(EMBEDDED_POST)?.parentElement?.closest(POST_BOUNDARY)) {
+      outer = outer.closest(EMBEDDED_POST)!.parentElement!.closest(POST_BOUNDARY);
+    }
+    return outer instanceof HTMLElement && outer.contains(target) ? outer : boundary;
+  }
 
   let anchor: Element | null = target.closest(CONFIRMED_POST_TEXT_SELECTOR);
   if (!anchor) anchor = target.closest(CONFIRMED_CONTROL_MENU_SELECTOR);
@@ -145,10 +225,26 @@ export function findLinkedInPost(target?: Element): Element | null {
   return null;
 }
 
-export function extractLinkedInPost(post: Element): OpportunityDraft {
-  const textElement = post.matches(CONFIRMED_POST_TEXT_SELECTOR)
-    ? post
-    : post.querySelector(CONFIRMED_POST_TEXT_SELECTOR);
+export function extractLinkedInPost(selected: Element): OpportunityDraft {
+  const chain = originalPost(selected);
+  const post = chain.at(-1)!;
+  const repostAuthors = chain.slice(0, -1).map(wrapper => {
+    const { name, profileUrl, companyUrl } = author(wrapper);
+    const commentary = scoped(wrapper, CONFIRMED_POST_TEXT_SELECTOR + ', .update-components-text, .commentary')[0];
+    return { name, profileUrl, companyUrl, commentary: cleanText(commentary?.textContent) };
+  });
+  if (chain.length === 1) {
+    const header = scoped(post, SOCIAL_HEADER, true).find(node => /\breposted this\b/i.test(node.textContent ?? ''));
+    const link = header && Array.from(header.querySelectorAll<HTMLAnchorElement>('a[href]'))
+      .find(anchor => !!linkedInIdentity(anchor) && !!cleanText(anchor.textContent));
+    const url = link && linkedInIdentity(link);
+    if (header) repostAuthors.push({ name: cleanText(link?.textContent),
+      profileUrl: url?.includes('/in/') ? url : undefined, companyUrl: url?.includes('/company/') ? url : undefined,
+      commentary: undefined });
+  }
+  const bodySelector = `${CONFIRMED_POST_TEXT_SELECTOR}, .feed-shared-update-v2__description, .update-components-text, .commentary, [data-test-id="main-feed-activity-card__commentary"], span.break-words`;
+  const textElement = post.matches(bodySelector) ? post :
+    scoped(post, CONFIRMED_POST_TEXT_SELECTOR)[0] ?? scoped(post, bodySelector)[0];
   const readBody = (node: Node): string => {
     if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
     if (!(node instanceof Element) || node.matches('button, [role="button"], script, style, [data-internradar-capture-button]')) return '';
@@ -156,47 +252,23 @@ export function extractLinkedInPost(post: Element): OpportunityDraft {
     const children = Array.from(node.childNodes).map(readBody).join('');
     return node.matches('p, div, li, h1, h2, h3, h4') ? `\n${children}\n` : children;
   };
-  const rawText = textElement ? readBody(textElement) : undefined;
+  const rawText = textElement ? readBody(textElement) : "";
   const collapsed = Array.from(post.querySelectorAll('button')).some(button =>
     /(?:see|show) more/i.test(button.getAttribute('aria-label') ?? button.textContent ?? '') &&
     (textElement?.contains(button) || button.getAttribute('aria-expanded') === 'false'));
-  const text = rawText
-    ? rawText.replace(/\u00a0/g, ' ').replace(/[\t ]+/g, ' ').replace(/ *\n */g, '\n').trim()
-    : firstText(post, [
-        '[class*="feed-shared-update-v2__description"]',
-        '[class*="update-components-text"]',
-        '[class*="commentary"]',
-        '[data-test-id="main-feed-activity-card__commentary"]',
-        'span.break-words',
-      ]) ?? '';
+  const text = rawText.replace(/\u00a0/g, ' ').replace(/[\t ]+/g, ' ').replace(/ *\n */g, '\n').trim();
 
-  const header = post.querySelector<HTMLElement>(
-    '[class*="update-components-actor"], [class*="feed-shared-actor"], [class*="actor__container"], [class*="actor"]',
-  ) ?? post;
-
-  const authorAnchor = header.querySelector<HTMLAnchorElement>('a[href*="/in/"]') ??
-    post.querySelector<HTMLAnchorElement>('a[href*="/in/"]');
-
-  const controlMenu = post.matches(CONFIRMED_CONTROL_MENU_SELECTOR)
-    ? post
-    : post.querySelector(CONFIRMED_CONTROL_MENU_SELECTOR);
-  const controlLabel = controlMenu?.getAttribute('aria-label') ?? '';
-  const menuAuthor = /Open control menu for post by (.+)$/i.exec(controlLabel)?.[1]?.trim();
-
-  const authorName = cleanText(authorAnchor?.querySelector('[class*="name"]')?.textContent) ??
-    cleanText(authorAnchor?.querySelector('[data-anonymize="person-name"]')?.textContent) ??
-    cleanText(header.querySelector('[class*="actor__name"]')?.textContent) ??
-    firstText(header, [
-      '[class*="update-components-actor__name"]',
-      '[class*="feed-shared-actor__name"]',
-      '[class*="actor__name"]',
-      '[data-anonymize="person-name"]',
-    ]) ?? menuAuthor;
-
-  const authorProfileUrl = normalizedHref(authorAnchor);
-
-  const companyAnchor = post.querySelector<HTMLAnchorElement>('a[href*="/company/"]');
-  const companyName = cleanText(companyAnchor?.textContent) ??
+  const identity = author(post);
+  const employer = identity.profileUrl && identity.header
+    ? Array.from(identity.header.querySelectorAll<HTMLAnchorElement>('a[href]')).find(anchor => linkedInIdentity(anchor)?.includes('/company/'))
+    : undefined;
+  const mentions = Array.from(textElement?.querySelectorAll<HTMLAnchorElement>('a[href]') ?? [])
+    .filter(anchor => linkedInIdentity(anchor)?.includes('/company/'))
+    .flatMap(anchor => cleanText(anchor.textContent) ?? []);
+  const headline = identity.header && firstText(identity.header, ['[class*="actor__description"] [aria-hidden="true"]',
+    '[class*="actor__description"]', '[data-anonymize="headline"]']);
+  const authorEmployer = cleanText(employer?.textContent) ?? cleanText(headline?.match(/\bat\s+([^·|\n]{1,100})$/i)?.[1]);
+  const companyName = identity.companyUrl ? identity.name : mentions[0] ?? authorEmployer ??
     firstText(post, ['[class*="company-name"]', '[data-test-company-name]']);
 
   let originalUrl = canonicalLinkedInPostUrl(post);
@@ -207,9 +279,10 @@ export function extractLinkedInPost(post: Element): OpportunityDraft {
       'a[href*="?activity="]',
     ];
     for (const selector of permalinkSelectors) {
-      const link = post.querySelector<HTMLAnchorElement>(selector);
+      const link = scoped<HTMLAnchorElement>(post, selector)[0];
+      if (link?.closest('.update-components-text, .commentary, ' + CONFIRMED_POST_TEXT_SELECTOR)) continue;
       const href = normalizedHref(link);
-      if (!href) continue;
+      if (!href || !/^(.+\.)?linkedin\.com$/i.test(new URL(href).hostname)) continue;
       try {
         const url = new URL(href);
         const isPostsLink = url.pathname.startsWith('/posts/') && /activity-[0-9]+/i.test(url.pathname);
@@ -262,8 +335,11 @@ export function extractLinkedInPost(post: Element): OpportunityDraft {
 
   return {
     text,
-    authorName,
-    authorProfileUrl,
+    source: 'LinkedIn',
+    authorName: identity.name,
+    authorProfileUrl: identity.profileUrl,
+    linkedInAuthor: { companyUrl: identity.companyUrl, employer: authorEmployer, headline, mentionedCompanies: [...new Set(mentions)],
+      repostAuthors, originalProfileVerified: Boolean(identity.profileUrl) },
     companyName,
     originalUrl: originalUrl || undefined,
     sourcePageUrl,
@@ -282,7 +358,7 @@ function getActivityIdentifier(post: Element): string | undefined {
     post.getAttribute('data-activity-urn'),
   ];
 
-  for (const element of [post, ...Array.from(post.querySelectorAll('[data-urn], [data-id], [data-activity-urn], a[href]'))]) {
+  for (const element of [post, ...scoped(post, '[data-urn], [data-id], [data-activity-urn], a[href]').filter(element => !element.closest('.update-components-text, .commentary, ' + CONFIRMED_POST_TEXT_SELECTOR))]) {
     urnAttributes.push(
       element.getAttribute('data-urn'),
       element.getAttribute('data-id'),
@@ -300,7 +376,7 @@ function getActivityIdentifier(post: Element): string | undefined {
 
     const activityParamMatch = /(?:[?&]activity=|[?&]activity%3D)([^&#/?]+)/i.exec(value);
     if (activityParamMatch?.[1]) {
-      const decoded = decodeURIComponent(activityParamMatch[1]);
+      const decoded = activityParamMatch[1];
       const identifier = /(?:urn:li:activity:)?([0-9]+)/i.exec(decoded)?.[1];
       if (identifier) return identifier;
     }
@@ -309,12 +385,12 @@ function getActivityIdentifier(post: Element): string | undefined {
 }
 
 function canonicalLinkedInPostUrl(post: Element): string | undefined {
-  for (const anchor of Array.from(post.querySelectorAll<HTMLAnchorElement>('a[href*="/posts/"]'))) {
+  for (const anchor of scoped<HTMLAnchorElement>(post, 'a[href*="/posts/"]').filter(anchor => !anchor.closest('.update-components-text, .commentary, ' + CONFIRMED_POST_TEXT_SELECTOR))) {
     const href = normalizedHref(anchor);
     if (href) {
       try {
         const url = new URL(href);
-        if (url.pathname.startsWith('/posts/') && /activity-[0-9]+/i.test(url.pathname)) return href;
+        if (/^(.+\.)?linkedin\.com$/i.test(url.hostname) && url.pathname.startsWith('/posts/') && /activity-[0-9]+/i.test(url.pathname)) return href;
       } catch {
         // Ignore malformed permalink candidates.
       }

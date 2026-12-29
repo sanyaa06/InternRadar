@@ -13,6 +13,7 @@ export interface Route {
   listing?: string;
   composer?: boolean;
   draft?: string;
+  setup?: boolean;
 }
 
 export function routeQuery(route: Route): string {
@@ -21,6 +22,7 @@ export function routeQuery(route: Route): string {
     if (route[key]) params.set(key, route[key]);
   }
   if (route.composer) params.set('composer', '1');
+  if (route.setup) params.set('setup', '1');
   if (route.listing && wellfoundListingKey(route.listing)) params.set('listing', route.listing);
   return params.toString();
 }
@@ -40,6 +42,7 @@ export function readRoute(query: string, fallback: Destination): Route {
     companyTab: COMPANY_TABS.find(value => value === params.get('companyTab')),
     composer: params.get('composer') === '1',
     draft: id('draft'),
+    setup: params.get('setup') === '1',
   };
 }
 
@@ -64,8 +67,9 @@ export async function openAssistant(tab: { id: number; windowId: number; url?: s
   await Promise.all([opening, browser.storage.session.set({ [ASSISTANT_HANDOFF]: handoff })]);
 }
 
-export function popupSource(url = '') {
-  const radar = radarCapture(url);
+export function popupSource(url = '', extensionUrl?: string) {
+  const radar = radarCapture(url, extensionUrl);
+  if (radar.kind === 'workspace') return { label: radar.title, action: 'Open assistant' };
   const adapter = recognizeSource(url);
   if (radar.kind === 'linkedin') return { label: 'LinkedIn', action: 'Pick a post', pick: true };
   if (wellfoundListingKey(url)) return { label: 'Wellfound', action: 'Research opportunity' };

@@ -120,3 +120,74 @@ describe('LinkedIn extraction', () => {
     );
   });
 });
+
+const actor = (name: string, path: string) =>
+  `<div class="update-components-actor"><a href="https://www.linkedin.com/${path}/"><span class="update-components-actor__name">${name}</span></a></div>`;
+const body = (value: string) => `<span data-testid="expandable-text-box">${value}</span>`;
+
+describe('LinkedIn post attribution', () => {
+  it('ignores the person who liked a post and the person who commented', () => {
+    document.body.innerHTML = `<article data-urn="urn:li:activity:101">
+      <div class="update-components-header"><a href="https://www.linkedin.com/in/liker/">Liker</a> liked this</div>
+      ${actor('Original Person', 'in/original')}${body('Original publication')}
+      <div class="comments-comment-item">${actor('Commenter', 'in/commenter')}</div></article>`;
+    const draft = extractLinkedInPost(document.querySelector('article')!);
+    expect(draft.authorProfileUrl).toBe('https://www.linkedin.com/in/original/');
+    expect(draft.authorName).toBe('Original Person');
+    expect(draft.originalUrl).toContain('activity:101');
+  });
+
+  it.each(['', 'My commentary'])('attributes a repost with commentary %j to the embedded original', commentary => {
+    document.body.innerHTML = `<article data-urn="urn:li:activity:102">
+      ${actor('Reposter', 'in/reposter')}${commentary ? body(commentary) : ''}
+      <div class="update-components-mini-update-v2" data-urn="urn:li:activity:103">
+        ${actor('Original Company', 'company/original')}${body('Original publication')}
+      </div></article>`;
+    const post = resolveLinkedInPost(document.querySelector('.update-components-mini-update-v2 span')!)!;
+    expect(post.tagName).toBe('ARTICLE');
+    expect(extractLinkedInPost(post)).toMatchObject({
+      authorName: 'Original Company', text: 'Original publication',
+      originalUrl: 'https://www.linkedin.com/feed/update/urn:li:activity:103/',
+      linkedInAuthor: { companyUrl: 'https://www.linkedin.com/company/original/',
+        originalProfileVerified: false, repostAuthors: [{ name: 'Reposter', commentary: commentary || undefined }] },
+    });
+  });
+
+  it('follows a nested repost to the innermost author and keeps both repost roles', () => {
+    document.body.innerHTML = `<article>
+      ${actor('Outer', 'in/outer')}${body('Outer note')}
+      <div class="update-components-mini-update-v2">${actor('Inner', 'in/inner')}
+        <article data-urn="urn:li:activity:104">${actor('Publisher', 'in/publisher')}${body('Original text')}</article>
+      </div></article>`;
+    const draft = extractLinkedInPost(resolveLinkedInPost(document.querySelector('[data-urn] [data-testid]')!)!);
+    expect(draft.authorProfileUrl).toContain('/in/publisher/');
+    expect(draft.linkedInAuthor?.repostAuthors.map(item => item.name)).toEqual(['Outer', 'Inner']);
+  });
+
+  it('leaves the profile unavailable when only social or body links can be found', () => {
+    document.body.innerHTML = `<article>
+      ${actor('Reposter', 'in/reposter')}
+      <div class="update-components-mini-update-v2">
+        ${body('<a href="https://www.linkedin.com/in/mentioned/">Mentioned person</a> and <a href="https://www.linkedin.com/company/mentioned/">Mentioned business</a>')}
+      </div></article>`;
+    const draft = extractLinkedInPost(document.querySelector('article')!);
+    expect(draft.authorName).toBeUndefined();
+    expect(draft.authorProfileUrl).toBeUndefined();
+    expect(draft.linkedInAuthor?.mentionedCompanies).toEqual(['Mentioned business']);
+  });
+});
+
+it('associates the TensorTonic actor avatar with the original author and ignores the liker', () => {
+  document.body.innerHTML = `<article data-urn="urn:li:activity:999">
+    <div class="update-components-header"><a href="https://www.linkedin.com/in/liker/">Abinaya Thennarasu</a> likes this</div>
+    <div class="update-components-actor">
+      <a href="https://in.linkedin.com/in/pratham-grover/overlay/photo/?trk=feed" aria-label="View Pratham Grover’s profile"><img alt="Pratham Grover"></a>
+      <span class="update-components-actor__name"><span aria-hidden="true">Pratham Grover</span><span class="visually-hidden">Pratham Grover</span></span>
+      <span class="update-components-actor__description">Founder at TensorTonic</span>
+    </div>${body('TensorTonic is hiring an engineer.')}</article>`;
+  expect(extractLinkedInPost(document.querySelector('article')!)).toMatchObject({
+    authorName: 'Pratham Grover',
+    authorProfileUrl: 'https://www.linkedin.com/in/pratham-grover/',
+    linkedInAuthor: { originalProfileVerified: true, employer: 'TensorTonic' },
+  });
+});

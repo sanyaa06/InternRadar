@@ -28,7 +28,7 @@ describe('Gmail outreach composition', () => {
     const draft = createDraft({ company: 'Acme', contact: 'Jane', role: 'Backend Engineering' });
     draft.mode = 'template';
     const template = templateDraft(draft);
-    expect(template.subject).toContain('Summer 2027');
+    expect(template.subject).toContain('opportunities');
     expect(template.body).toContain('Hi Jane');
   });
 
@@ -43,6 +43,6 @@ describe('Gmail outreach composition', () => {
     const template = templateDraft(draft);
     expect(template.body).toContain("recent product launch");
     expect(template.body).not.toContain('I applied');
-    expect(template.subject).toContain('Summer 2027');
+    expect(template.subject).toContain('opportunities');
   });
 });

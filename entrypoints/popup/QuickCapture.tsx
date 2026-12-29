@@ -5,11 +5,13 @@ import type { Opportunity } from '@/src/types/opportunity';
 import { Button, IconButton } from '@/src/ui/Primitives';
 import { CaptureRows } from '@/src/ui/CaptureRows';
 import { openAssistant, openWorkspace, popupSource } from '@/src/ui/navigation';
+import { useCareerProfile } from '@/src/storage/careerProfile';
 
 export function QuickCapture() {
   const [tab, setTab] = useState<{ id: number; windowId: number; url?: string }>();
   const [items, setItems] = useState<Opportunity[]>([]);
   const [error, setError] = useState('');
+  const profile = useCareerProfile();
   useEffect(() => {
     let active = true;
     let revision = 0;
@@ -28,7 +30,7 @@ export function QuickCapture() {
     browser.storage.onChanged.addListener(update);
     return () => { active = false; browser.storage.onChanged.removeListener(update); };
   }, []);
-  const source = popupSource(tab?.url);
+  const source = popupSource(tab?.url, browser.runtime.getURL?.('/'));
   const assistant = (pick = false) => {
     if (!tab) return;
     void openAssistant(tab, { page: 'Radar' }, pick).then(() => window.close())
@@ -48,6 +50,9 @@ export function QuickCapture() {
       <Button primary disabled={!tab} onClick={() => assistant(source.pick)}>{source.action}</Button>
     </section>
     {error && <p role="alert">{error}</p>}
+    {profile && ['new', 'in_progress'].includes(profile.profile.career.onboarding_status) &&
+      <button className="text-button" onClick={() => void openWorkspace({ page: 'My profile', setup: true })
+        .catch(() => setError('Could not open setup.'))}>Complete setup</button>}
     <div className="section-heading"><h2>Recent captures</h2>
       <button className="text-button" onClick={() => void openWorkspace({ page: 'Saved' }).catch(() => setError('Could not open Saved.'))}>View all</button>
     </div>

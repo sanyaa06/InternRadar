@@ -1,4 +1,11 @@
+import { COMPANY_CATEGORIES, radarApi, type CompanyCategory } from '@/src/intelligence/companyRadar';
+import { DailyRadar, DailyRadarSummary } from './DailyRadar';
 import { PanelDialog } from './PanelDialog';
+import { ContactIntelligence } from './ContactIntelligence';
+import { CompanyResearch } from './CompanyResearch';
+import { Contribution } from './Contribution';
+import { normalizeLinkedInProfile } from '@/src/extraction/linkedin';
+import { fromOpportunity } from '@/src/storage/applicationViews';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight, Bookmark, Inbox, Radar as RadarIcon, Search, Trash2,
@@ -12,6 +19,8 @@ import {
   createPickerCancellationMessage,
   createSetPickerDebugMessage,
   isLinkedInTab,
+  canConnectLinkedIn,
+  linkedInConnectionFailure,
   registerLinkedInSelectionListener,
   type ActiveLinkedInTab,
 } from '@/src/utils/picker';
@@ -26,6 +35,8 @@ import { ASSISTANT_HANDOFF, openWorkspace, popupSource, readRoute, routeQuery,
 import { CaptureRows } from '@/src/ui/CaptureRows';
 import { IconButton } from '@/src/ui/Primitives';
 import { WorkspaceNav, Today, ContactsLibrary, WorkspaceSettings } from './WorkspaceViews';
+import { CareerSetup } from './CareerSetup';
+import { useCareerProfile } from '@/src/storage/careerProfile';
 import { extractSelection, PENDING_SELECTION, type PendingSelection } from '@/src/intelligence/selectionCapture';
 import { isValidAdvertisedRoleTitle } from '@/src/intelligence/extractOpportunity';
 import type { ApplicationDraft } from '@/src/types/application';
@@ -49,6 +60,7 @@ interface SelectedDraft {
   text: string;
   authorName?: string;
   authorProfileUrl?: string;
+  linkedInAuthor?: Opportunity['linkedInAuthor'];
   companyName?: string;
   originalUrl?: string;
   sourcePageUrl?: string;
@@ -77,7 +89,11 @@ const selectionReviewKey = (id: string) => `internradar_selection_review:${id}`;
 export default function App({ workspace = false }: { workspace?: boolean }) {
   const openComposer = useComposer();
   const [initialRoute] = useState(() => readRoute(window.location.search, workspace ? 'Today' : 'Radar'));
+  const [savedClassification, setSavedClassification] = useState<CompanyCategory | ''>('');
+  const [companyCategories, setCompanyCategories] = useState<Record<string, CompanyCategory>>({});
   const [tab, setTab] = useState<TabName>(initialRoute.page);
+  const [setup, setSetup] = useState(Boolean(initialRoute.setup));
+  const careerProfile = useCareerProfile(workspace);
   const [opportunityId, setOpportunityId] = useState(initialRoute.opportunity);
   const [applicationId, setApplicationId] = useState(initialRoute.application);
   const [companyTab, setCompanyTab] = useState<CompanyTab>(initialRoute.companyTab ?? 'Overview');
@@ -94,7 +110,7 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
   const [activeUrl, setActiveUrl] = useState(initialRoute.listing);
   const activePage = useRef("");
   const revision = useRef(0);
-  const radar = activeUrl === undefined ? undefined : radarCapture(activeUrl);
+  const radar = activeUrl === undefined ? undefined : radarCapture(activeUrl, browser.runtime.getURL?.('/'));
   const [savedCapture, setSavedCapture] = useState<Opportunity>();
   const [manualOpen, setManualOpen] = useState(false);
   const [manualCapture, setManualCapture] = useState<SourceCaptureDraft>(() => buildManualCaptureDraft(''));
@@ -116,6 +132,7 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
   const [filter, setFilter] = useState<'All' | OpportunityType>('All');
   const [editing, setEditing] = useState<Opportunity | null>(null);
   const [connectionState, setConnectionState] = useState<ConnectionState>('checking');
+  const [connectionFailure, setConnectionFailure] = useState<ReturnType<typeof linkedInConnectionFailure> | 'unsupported'>();
   const [selectedPreview, setSelectedPreview] = useState<SelectedDraft | null>(null);
   const [pickerActive, setPickerActive] = useState(false);
   const [debugMode, setDebugMode] = useState(false);
@@ -124,9 +141,18 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
   const [startupOutreach, setStartupOutreach] = useState<ApplicationDraft>();
   const [importedCompanies, setImportedCompanies] = useState<ImportedLinkedInCompany[]>([]);
   const [openCompanyId, setOpenCompanyId] = useState(initialRoute.company);
+  useEffect(() => {
+    if (tab !== 'Saved') return;
+    let active = true;
+    void radarApi<Record<string, CompanyCategory>>('/company-categories').then(value => {
+      if (active) setCompanyCategories(value);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [tab]);
   const applicationState = useApplications();
   const navigate = (route: Route) => {
     setTab(route.page);
+    setSetup(Boolean(route.setup));
     setOpenCompanyId(route.company);
     setCompanyTab(route.companyTab ?? 'Overview');
     setOpportunityId(route.opportunity);
@@ -138,6 +164,26 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
     if (workspace) window.history.replaceState(null, '', `?${routeQuery(route)}`);
     if (route.composer) openComposer({}, true, route.draft);
   };
+  const [savedTools, setSavedTools] = useState<{ opportunity: string; section: 'Contacts' | 'Research' | 'Contribution'; companyId: string; author?: boolean }>();
+  async function openSavedTool(item: Opportunity, section: 'Contacts' | 'Research' | 'Contribution', author = false) {
+    const draft = fromOpportunity(item);
+    const url = publicUrl(item.originalUrl ?? item.sourcePageUrl ?? '');
+    const hiring = item.structured.hiringCompanyName;
+    const captured = item.linkedInAuthor && item.originalUrl && draft.company
+      ? await importLinkedInCompanies({ ...item, text: item.rawText ?? item.text }, [{
+        name: draft.company, role: 'Hiring organization', evidence: hiring?.evidence[0] ?? item.text,
+      }], classifyLinkedInSignal(item.rawText ?? item.text))
+      : [];
+    const imported = item.startupId || captured[0]?.companyId || (draft.company && url
+      ? (await importCapturedCompany({ ...buildManualCaptureDraft(url), company: draft.company, companyWebsite: draft.companyWebsite }))?.companyId
+      : undefined);
+    if (!imported) { setError('Add a company name and source URL, or open the linked company, to use this action.'); return; }
+    if (!item.startupId) {
+      await updateOpportunityIf(item.id, current => !current.startupId, current => ({ ...current, startupId: imported }));
+      await refresh();
+    }
+    setSavedTools({ opportunity: item.id, section, companyId: imported, author });
+  }
   const showCompany = (id: string, section: CompanyTab = 'Overview') => navigate({ page: 'Discover', company: id, companyTab: section });
   const trackedCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -175,13 +221,44 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
     }
   };
 
-  const pingLinkedInTab = async (tabId: number): Promise<boolean> => {
+  const probeLinkedIn = async (tabId: number): Promise<ReturnType<typeof linkedInConnectionFailure> | undefined> => {
     try {
       const response = await browser.tabs.sendMessage(tabId, { type: 'PING_LINKEDIN_CONTENT' }) as PingResponse;
-      return Boolean(response?.ok);
-    } catch {
+      return response?.ok && response.ready !== false ? undefined : 'no-response' as const;
+    } catch (caught) {
+      return linkedInConnectionFailure(caught);
+    }
+  };
+
+  const reconnectLinkedIn = async (tab: ActiveLinkedInTab & { id: number }, force = false) => {
+    const page = tab.url ?? '';
+    const request = revision.current;
+    if (!canConnectLinkedIn(page)) {
+      setConnectionFailure('unsupported');
+      setConnectionState('disconnected');
       return false;
     }
+    let failure: Awaited<ReturnType<typeof probeLinkedIn>> = await probeLinkedIn(tab.id);
+    if (failure || force) {
+      try {
+        const injection = await browser.runtime.sendMessage({ type: 'REINJECT_LINKEDIN_CONTENT', tabId: tab.id }) as
+          { ok?: boolean; reason?: string } | undefined;
+        if (!injection?.ok) failure = linkedInConnectionFailure(injection?.reason ?? '');
+        else {
+          for (let retry = 0; retry < 3; retry += 1) {
+            failure = await probeLinkedIn(tab.id);
+            if (!failure) break;
+            await new Promise(resolve => window.setTimeout(resolve, 100));
+          }
+        }
+      } catch (caught) {
+        failure = linkedInConnectionFailure(caught);
+      }
+    }
+    if (revision.current !== request) return false;
+    setConnectionFailure(failure);
+    setConnectionState(failure ? 'disconnected' : 'connected');
+    return !failure;
   };
 
   const refreshSelectedPreview = async (tabId: number): Promise<void> => {
@@ -226,10 +303,15 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
         return;
       }
       activeLinkedInTabId.current = activeTab.id;
-      const connected = await pingLinkedInTab(activeTab.id);
-      if (request === revision.current) setConnectionState(connected ? 'connected' : 'disconnected');
-    } catch {
+      const failure = canConnectLinkedIn(url) ? await probeLinkedIn(activeTab.id) : 'unsupported';
+      if (request === revision.current) {
+        setConnectionFailure(failure);
+        setConnectionState(failure ? 'disconnected' : 'connected');
+      }
+    } catch (caught) {
+      if (request !== revision.current) return;
       activeLinkedInTabId.current = null;
+      setConnectionFailure(linkedInConnectionFailure(caught));
       setConnectionState('disconnected');
     }
   };
@@ -272,45 +354,14 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
     activeLinkedInTabId.current = activeTab.id;
     setSelectedPreview(null);
 
-    let connected = await pingLinkedInTab(activeTab.id);
-    if (!connected) {
-      try {
-        const reinjection = await browser.runtime.sendMessage({
-          type: 'REINJECT_LINKEDIN_CONTENT',
-          tabId: activeTab.id,
-        }) as { ok?: boolean; reason?: string };
-        if (!reinjection?.ok) {
-          setConnectionState('disconnected');
-          setError(reinjection?.reason
-            ? `LinkedIn connection unavailable: ${reinjection.reason}. Refresh the LinkedIn page, then try again.`
-            : 'LinkedIn connection unavailable. Refresh the LinkedIn page, then try again.');
-          return;
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, 150));
-        connected = await pingLinkedInTab(activeTab.id);
-      } catch {
-        setConnectionState('disconnected');
-        setError('LinkedIn connection unavailable. Refresh the LinkedIn page, then try again.');
-        return;
-      }
-    }
-
-    if (!connected) {
+    if (!(await reconnectLinkedIn(activeTab))) {
       setPickerActive(false);
-      setConnectionState('disconnected');
-      setError('LinkedIn is not ready yet. Reload the page and retry Pick a post.');
       return;
     }
-
     try {
       await browser.tabs.sendMessage(activeTab.id, createSetPickerDebugMessage(debugMode));
-      const response = await browser.tabs.sendMessage(activeTab.id, createPickerActivationMessage()) as { ok?: boolean; ready?: boolean };
-      if (!response?.ok || !response?.ready) {
-        setPickerActive(false);
-        setConnectionState('disconnected');
-        setError('LinkedIn did not accept picker activation. Reload the page and try again.');
-        return;
-      }
+      const response = await browser.tabs.sendMessage(activeTab.id, createPickerActivationMessage()) as PingResponse;
+      if (!response?.ok || !response.ready) throw new Error('LinkedIn did not accept picker activation.');
       setConnectionState('connected');
       setPickerActive(true);
       setStatus('Selection mode active. Choose a LinkedIn post.');
@@ -563,34 +614,7 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
       return;
     }
 
-    let connected = await pingLinkedInTab(activeTab.id);
-    if (!connected) {
-      try {
-        const reinjection = await browser.runtime.sendMessage({
-          type: 'REINJECT_LINKEDIN_CONTENT',
-          tabId: activeTab.id,
-        }) as { ok?: boolean; reason?: string };
-        if (!reinjection?.ok) {
-          setConnectionState('disconnected');
-          setError(reinjection?.reason
-            ? `LinkedIn connection unavailable: ${reinjection.reason}. Refresh the LinkedIn page, then try again.`
-            : 'LinkedIn connection unavailable. Refresh the LinkedIn page, then try again.');
-          return;
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, 150));
-        connected = await pingLinkedInTab(activeTab.id);
-      } catch {
-        setConnectionState('disconnected');
-        setError('LinkedIn connection unavailable. Refresh the LinkedIn page, then try again.');
-        return;
-      }
-    }
-
-    if (!connected) {
-      setConnectionState('disconnected');
-      setError('LinkedIn is not ready yet. Reload the page and retry Capture, or use Manual capture.');
-      return;
-    }
+    if (!(await reconnectLinkedIn({ id: activeTab.id, url: activeTab.url }))) return;
 
     setConnectionState('connected');
     try {
@@ -845,9 +869,20 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
       </header>
 
       <main className="content" ref={content}>
-        {tab === 'Today' && <Today opportunities={opportunities} records={applicationState.records} onNavigate={navigate} pendingCapture={!!selection} />}
+        {tab === 'Today' && <>
+          {careerProfile && careerProfile.profile.career.onboarding_status !== 'completed' && <section className="career-invitation">
+            <h2>{careerProfile.existing || opportunities.length || applicationState.records.length ? 'Complete your career profile' : 'Find work worth doing'}</h2>
+            <p>Set your career preferences to personalize discovery and outreach.</p>
+            <button className="secondary-button" onClick={() => navigate({ page: 'My profile', setup: true })}>
+              {careerProfile.profile.career.onboarding_status === 'in_progress' ? 'Resume setup' : 'Complete setup'}</button>
+          </section>}
+          {workspace ? <DailyRadar records={applicationState.records} onOpen={showCompany} onTrack={setStartupOutreach}
+            onEditProfile={() => navigate({ page: 'My profile' })} /> : <DailyRadarSummary />}
+          <Today opportunities={opportunities} records={applicationState.records} onNavigate={navigate} pendingCapture={!!selection} />
+        </>}
         {tab === 'Contacts' && <ContactsLibrary onCompany={showCompany} />}
-        {(tab === 'Settings' || tab === 'My profile') && <WorkspaceSettings profileOnly={tab === 'My profile'} records={applicationState.records}
+        {tab === 'My profile' && <CareerSetup key={String(setup)} setup={setup} exit={() => navigate({ page: 'Today' })} />}
+        {tab === 'Settings' && <WorkspaceSettings profileOnly={false} records={applicationState.records}
           backendStatus={backendStatus} automaticAI={automaticAI} onAutomaticAI={enabled => {
             setAutomaticAI(enabled);
             void browser.storage.local.set({ internradar_auto_ai: enabled });
@@ -883,14 +918,20 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
 
         {(!workspace || tab === 'Radar') && (
           <section className="radar" hidden={tab !== 'Radar'}>
-            {activeUrl && <p className="eyebrow">Current website · {popupSource(activeUrl).label}</p>}
-            {radar?.kind === 'guide' && <div className="capture-card"><div><h2>{radar.title}</h2><p>{radar.hint}</p></div></div>}
+            {activeUrl && <p className="eyebrow">Current website · {popupSource(activeUrl, browser.runtime.getURL?.('/')).label}</p>}
+            {radar?.kind === 'workspace' && <div className="tracker-actions">
+              <button className="primary-button" onClick={() => navigate({ page: 'Today' })}>Today</button>
+              <button className="secondary-button" onClick={() => navigate({ page: 'Saved' })}>Saved opportunities</button>
+              <button className="secondary-button" onClick={() => navigate({ page: 'Tracker' })}>Tracker</button>
+            </div>}
+            {radar?.kind === 'guide'  && <div className="capture-card"><div><h2>{radar.title}</h2><p>{radar.hint}</p></div></div>}
             {activeUrl && wellfoundListingKey(activeUrl)
               ? <WellfoundAssistant key={wellfoundListingKey(activeUrl)} url={activeUrl} records={applicationState.records}
                 onOpen={showCompany}
                 onTrack={setStartupOutreach} onExisting={application => navigate({ page: 'Tracker', application })} />
-              : radar && radar.kind !== 'guide' && radar.kind !== 'linkedin' && captureForm}
+              : radar && radar.kind !== 'guide' && radar.kind !== 'linkedin' && radar.kind !== 'workspace' && captureForm}
             {savedCapture && <div className="tracker-actions">
+              <button className="primary-button" onClick={() => { navigate({ page: 'Saved', opportunity: savedCapture.id }); void openSavedTool(savedCapture, 'Contacts').catch(() => setError('Company tools could not be opened.')); }}>Find people and emails</button>
               <button className="secondary-button" onClick={() => setTracking(savedCapture)}>Track application</button>
               <button className="secondary-button" onClick={() => openComposer({ company: savedCapture.companyName,
                 role: savedCapture.structured.roleTitles[0]?.title, opportunityId: savedCapture.id,
@@ -907,16 +948,28 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
                 <div className={`connection-status ${connectionState}`}>
                   <span />
                   {connectionState === 'connected' && 'LinkedIn connected'}
-                  {connectionState === 'disconnected' && 'LinkedIn unavailable'}
+                  {connectionState === 'disconnected' && 'LinkedIn capture disconnected'}
                   {connectionState === 'checking' && 'Checking LinkedIn'}
                   {connectionState === 'not-linkedin' && 'Open a LinkedIn page'}
                 </div>
+                {connectionState === 'disconnected' && <div>
+                  <p>{connectionFailure === 'unsupported' ? 'Open the LinkedIn feed, a post, search results, a profile, or Jobs to capture.'
+                    : connectionFailure === 'access' ? 'Allow InternRadar access to LinkedIn in Chrome extension settings, then reload the page.'
+                    : connectionFailure === 'reload' ? 'The extension context was reloaded. Reload the LinkedIn tab and reopen InternRadar.'
+                    : connectionFailure === 'no-response' ? 'The LinkedIn capture script did not respond. Reconnect, or reload the LinkedIn tab after an extension update.'
+                    : 'Could not reach the LinkedIn tab. Reload the page and try again.'}</p>
+                  {connectionFailure !== 'unsupported' && <button className="secondary-button" onClick={() => {
+                    void browser.tabs.query({ active: true, currentWindow: true }).then(([active]) => {
+                      if (isLinkedInTab(active)) return reconnectLinkedIn(active, true);
+                    }).catch(() => setError('Open the LinkedIn tab and reload it, then try again.'));
+                  }}>Reconnect LinkedIn</button>}
+                </div>}
               </div>
             </div>
             {selectedPreview ? (
               <div className="selected-preview">
                 <div className="selected-preview-meta">
-                  <strong>{selectedPreview.authorName ?? 'Author unavailable'}</strong>
+                  <strong>{selectedPreview.authorName ?? 'Original author unavailable'}</strong>
                   {selectedPreview.companyName && <span>{selectedPreview.companyName}</span>}
                 </div>
                 <p>{selectedPreview.text}</p>
@@ -997,7 +1050,11 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
 
         {tab === 'Saved' && (
           <section>
-            {opportunityId && <button className="text-button" onClick={() => navigate({ page: 'Saved' })}>← All saved opportunities</button>}
+            {opportunityId && <nav className="saved-opportunity-nav" aria-label="Saved opportunity navigation">
+              <button className="text-button" onClick={() => navigate({ page: 'Saved' })}>← All saved opportunities</button>
+              {opportunities.filter(item => item.id === opportunityId && item.startupId).map(item =>
+                <button key={item.id} className="secondary-button" onClick={() => showCompany(item.startupId!)}>Open company</button>)}
+            </nav>}
             {!opportunityId && <>
             <div className="structured-controls">
               <label className="search-box"><Search size={16} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search company, role, skills..." /></label>
@@ -1005,6 +1062,10 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
                 <select value={filter} onChange={(event) => setFilter(event.target.value as 'All' | OpportunityType)}>
                   <option value="All">All categories</option>
                   {OPPORTUNITY_TYPES.map((type) => <option key={type} value={type}>{type}</option>)}
+                </select>
+                <select aria-label="Company category" value={savedClassification} onChange={event => setSavedClassification(event.target.value as CompanyCategory | '')}>
+                  <option value="">All company categories</option>
+                  {COMPANY_CATEGORIES.map(category => <option key={category}>{category}</option>)}
                 </select>
                 <select aria-label="Source platform" value={sourceFilter} onChange={event => setSourceFilter(event.target.value)}>
                   {['All', 'LinkedIn', 'Wellfound', 'Y Combinator', 'Company careers', 'Manual'].map(value => <option key={value} value={value}>{value === 'All' ? 'All sources' : value}</option>)}
@@ -1050,14 +1111,38 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
             </>}
             {loading ? <div className="loading">Loading opportunities…</div> : !opportunityId && filtered.length === 0 ? (
               <div className="empty-state"><Bookmark size={26} /><h3>No saved opportunities</h3><p>{search || filter !== 'All' ? 'Try clearing the search or filter.' : 'Captured opportunities will appear here.'}</p></div>
-            ) : !opportunityId ? <CaptureRows items={filtered} onOpen={id => navigate({ page: 'Saved', opportunity: id })} /> : (
+            ) : !opportunityId ? (
+              COMPANY_CATEGORIES.filter(category => !savedClassification || savedClassification === category).map(category => {
+                const group = filtered.filter(item => (item.companyCategoryOverride || (item.startupId && companyCategories[item.startupId]) || 'Unknown') === category);
+                return group.length ? <section key={category} aria-label={category}><h3>{category} · {group.length}</h3>
+                  <CaptureRows items={group} onOpen={id => navigate({ page: 'Saved', opportunity: id })} />
+                </section> : savedClassification ? <p key={category}>No saved captures in this category.</p> : null;
+              })
+            ) : (
               <>
-              {opportunities.filter(item => item.id === opportunityId).map(item => item.startupId &&
-                <button key={item.id} className="text-button" onClick={() => showCompany(item.startupId!)}>Open company</button>)}
               {!opportunities.some(item => item.id === opportunityId) && <p className="empty-state">This saved opportunity is unavailable.</p>}
               <OpportunityList
                 items={opportunities.filter(item => item.id === opportunityId)}
                 onTrack={setTracking}
+                onTool={(item, section, author) => { void openSavedTool(item, section, author).catch(() => setError('Company tools could not be opened.')); }}
+                onRetryAuthor={async item => {
+                  const tabs = await browser.tabs.query({});
+                  const original = item.originalUrl && publicUrl(item.originalUrl);
+                  const tab = tabs.find(candidate => original && isLinkedInTab(candidate) &&
+                    candidate.url && new URL(candidate.url).pathname === new URL(original).pathname);
+                  if (!tab?.id || !await browser.runtime.sendMessage({ type: 'RETRY_LINKEDIN_AUTHOR', id: item.id, tabId: tab.id })) {
+                    setError('Open the original LinkedIn post in a tab and try again, or enter its author profile URL.');
+                    return;
+                  }
+                  await refresh();
+                  setStatus('Original author profile verified.');
+                }}
+                onCorrectAuthor={async (item, value) => {
+                  await updateOpportunityIf(item.id, () => true, current => ({ ...current, authorProfileUrl: value,
+                    linkedInAuthor: { mentionedCompanies: [], repostAuthors: [], ...current.linkedInAuthor,
+                      originalProfileVerified: false, profileSource: 'manual' } }));
+                  await refresh();
+                }}
                 trackedCounts={trackedCounts}
                 onEdit={setEditing}
                 onRecapture={async (id) => {
@@ -1078,6 +1163,18 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
                   await refresh();
                 }}
               />
+              {savedTools?.opportunity === opportunityId && opportunities.filter(item => item.id === opportunityId).map(item =>
+                <section className="saved-company-tools" key={`${item.id}-${savedTools.section}-${savedTools.author}`} aria-label={savedTools.section}>
+                  {savedTools.section === 'Contacts' && <ContactIntelligence initiallyOpen
+                    draft={{ ...fromOpportunity(item), startupId: savedTools.companyId }} records={applicationState.records}
+                    onTrack={setStartupOutreach}
+                    authorLead={item.authorName && (savedTools.author || item.linkedInAuthor?.originalProfileVerified) &&
+                        (!item.linkedInAuthor?.employer || item.linkedInAuthor.employer.toLowerCase() === fromOpportunity(item).company.toLowerCase())
+                      ? { name: item.authorName, linkedin: item.linkedInAuthor?.originalProfileVerified ? item.authorProfileUrl : undefined } : undefined} />}
+                  {savedTools.section === 'Research' && <CompanyResearch companyId={savedTools.companyId} onComplete={() => void refresh()} />}
+                  {savedTools.section === 'Contribution' && <Contribution companyId={savedTools.companyId}
+                    onResearch={() => setSavedTools({ ...savedTools, section: 'Research' })} />}
+                </section>)}
               </>
             )}
           </section>
@@ -1104,6 +1201,7 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
             } : undefined;
           })()} />}
         {(tab === 'Inbox') && <GmailInbox records={applicationState.records} />}
+        {!workspace && tab === 'Radar' && <DailyRadarSummary />}
       </main>
 
       {!workspace && <nav className="nav-tabs" aria-label="Main navigation">
@@ -1139,6 +1237,10 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
             event.preventDefault();
             const structured = editing.structured;
             const corrections = { ...editing.userCorrections };
+            const previous = opportunities.find(item => item.id === editing.id);
+            if (previous && previous.authorName !== editing.authorName) {
+              corrections.authorName = editing.authorName ?? null;
+            }
             if (editing.companyName?.trim()) corrections.hiringCompanyName = {
               value: editing.companyName.trim(), confidence: 'high', evidence: ['User corrected'], method: 'manual-correction',
             }; else delete corrections.hiringCompanyName;
@@ -1158,6 +1260,11 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
           }}>
             <h2 id="edit-opportunity-title">Edit capture</h2>
             <label>Post text<textarea required rows={5} value={editing.text} onChange={(event) => setEditing({ ...editing, text: event.target.value })} /></label>
+            {!editing.startupId && <label>Company category<select value={editing.companyCategoryOverride ?? ''} onChange={event =>
+              setEditing({ ...editing, companyCategoryOverride: (event.target.value || undefined) as CompanyCategory | undefined })}>
+              <option value="">Use available evidence</option>
+              {COMPANY_CATEGORIES.map(category => <option key={category}>{category}</option>)}
+            </select></label>}
             <label>Author name<input value={editing.authorName ?? ''} onChange={(event) => setEditing({ ...editing, authorName: event.target.value || undefined })} /></label>
             <label>Company name<input value={editing.companyName ?? ''} onChange={(event) => setEditing({ ...editing, companyName: event.target.value || undefined })} /></label>
             <label>Post permalink (optional)<input type="url" value={editing.originalUrl ?? ''} onChange={(event) => setEditing({ ...editing, originalUrl: event.target.value.trim() || undefined })} /></label>
@@ -1170,7 +1277,7 @@ export default function App({ workspace = false }: { workspace?: boolean }) {
   );
 }
 
-function OpportunityList({ items, compact = false, onEdit, onDelete, onReprocess, onAIAnalyze, onRecapture, onTrack, trackedCounts }: {
+function OpportunityList({ items, compact = false, onEdit, onDelete, onReprocess, onAIAnalyze, onRecapture, onTrack, onTool, onRetryAuthor, onCorrectAuthor, trackedCounts }: {
   items: Opportunity[];
   compact?: boolean;
   onEdit?: (item: Opportunity) => void;
@@ -1179,6 +1286,9 @@ function OpportunityList({ items, compact = false, onEdit, onDelete, onReprocess
   onAIAnalyze?: (id: string, force?: boolean) => void;
   onRecapture?: (id: string) => void;
   onTrack?: (item: Opportunity) => void;
+  onTool?: (item: Opportunity, section: 'Contacts' | 'Research' | 'Contribution', author?: boolean) => void;
+  onRetryAuthor?: (item: Opportunity) => Promise<void>;
+  onCorrectAuthor?: (item: Opportunity, value: string) => Promise<void>;
   trackedCounts?: ReadonlyMap<string, number>;
 }) {
   return <div className="opportunity-list">{items.map((item) => {
@@ -1198,11 +1308,18 @@ function OpportunityList({ items, compact = false, onEdit, onDelete, onReprocess
     const methods = values(structure.applicationMethods);
     const instructions = [...new Set(structure.applicationMethods.flatMap(method => method.evidence)
       .filter(quote => (item.rawText ?? item.text).toLowerCase().includes(quote.toLowerCase()) && !urls.includes(quote) && !emails.includes(quote)))];
-    const profile = item.authorProfileUrl && publicUrl(item.authorProfileUrl);
+    const linkedIn = item.source === 'LinkedIn' || [item.originalUrl, item.sourcePageUrl].some(url =>
+      isLinkedInTab({ id: 1, url }));
+    const profile = (item.linkedInAuthor?.originalProfileVerified || item.linkedInAuthor?.profileSource === 'manual') && item.authorProfileUrl && publicUrl(item.authorProfileUrl);
 
     return <article className="opportunity-card structured-card" key={item.id}>
       <div className="card-meta"><span className="category">{item.category}</span><span>{new Date(item.capturedAt).toLocaleDateString()}</span></div>
       <h3 className="company-title">{company ?? roles[0] ?? item.category}</h3>
+      {onTool && <div className="tracker-actions">
+        <button className="primary-button" onClick={() => onTool(item, 'Contacts')}>Find people and emails</button>
+        <button className="secondary-button" onClick={() => onTool(item, 'Research')}>Research company</button>
+        <button className="secondary-button" onClick={() => onTool(item, 'Contribution')}>How can I contribute?</button>
+      </div>}
       {onTrack && <div className="tracker-actions"><button className="primary-button" onClick={() => onTrack(item)}>Track application</button>
         <ComposeEmailButton context={{ company, role: roles[0], recipients: emails, opportunityId: item.id, advertised: false }} />
         {!!trackedCounts?.get(item.id) && <span>{trackedCounts.get(item.id)} tracked</span>}</div>}
@@ -1213,6 +1330,34 @@ function OpportunityList({ items, compact = false, onEdit, onDelete, onReprocess
       </div>
       {roles.length > (company ? 0 : 1) && <p className="role-summary"><strong>{roles.slice(company ? 0 : 1, 3).join(' · ')}</strong></p>}
       {roles.length > 3 && <details><summary>+{roles.length - 3} more roles</summary><ul>{roles.slice(3).map(role => <li key={role}>{role}</li>)}</ul></details>}
+      {linkedIn && <section aria-label="Original author" className="apply-section">
+        <h4>Original author</h4>
+        <p>{item.authorName && profile ? <>By <a href={profile} target="_blank" rel="noreferrer">{item.authorName}</a></> : item.authorName ? `By ${item.authorName} · Profile unverified` : 'Author unavailable'}{item.linkedInAuthor?.employer && ` · ${item.linkedInAuthor.employer}`}</p>
+        {profile && <a href={profile} target="_blank" rel="noreferrer">{item.linkedInAuthor?.profileSource === 'manual' ? 'Open manually supplied profile' : 'Open author profile'}</a>}
+        {!profile && item.authorName && <div className="tracker-actions">
+          {onRetryAuthor && <button className="secondary-button" onClick={() => void onRetryAuthor(item).catch(() => undefined)}>Retry author detection</button>}
+          {onTool && (!item.linkedInAuthor?.employer || item.linkedInAuthor.employer.toLowerCase() === fromOpportunity(item).company.toLowerCase())
+            ? <button className="secondary-button" onClick={() => onTool(item, 'Contacts', true)}>Find author</button>
+            : <a href={`https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(`${item.authorName} ${item.linkedInAuthor?.employer ?? ''}`)}`} target="_blank" rel="noreferrer">Find author</a>}
+        </div>}
+        {onCorrectAuthor && <details><summary>Correct author profile URL</summary><form onSubmit={event => {
+          event.preventDefault();
+          const input = event.currentTarget.elements.namedItem('profile') as HTMLInputElement;
+          const value = normalizeLinkedInProfile(input.value);
+          input.setCustomValidity(value ? '' : 'Enter a LinkedIn person profile URL.');
+          if (value) void onCorrectAuthor(item, value);
+          else input.reportValidity();
+        }}><label>LinkedIn profile URL<input required type="url" name="profile" defaultValue={profile || ''}
+          onChange={event => event.currentTarget.setCustomValidity('')} /></label><button type="submit">Save profile URL</button></form></details>}
+        {item.linkedInAuthor?.companyUrl && <a href={item.linkedInAuthor.companyUrl} target="_blank" rel="noreferrer">Original company author</a>}
+        {item.linkedInAuthor?.repostAuthors.map((repost, index) => <p key={index}>
+          {repost.commentary ? 'Repost commentary by' : 'Reposted by'} {repost.name || 'Unknown'}{repost.commentary && ` · ${repost.commentary}`}
+        </p>)}
+      </section>}
+      {structure.recruitmentEvent && <p><strong>{structure.recruitmentEvent.name}</strong>
+        {structure.recruitmentEvent.date && ` · ${structure.recruitmentEvent.date}`}
+        {structure.recruitmentEvent.inferredYear && ' (year inferred)'}</p>}
+      {!!structure.mentionedSkills?.length && <p><strong>Skills mentioned</strong> {values(structure.mentionedSkills).join(' · ')}</p>}
       <div className="structured-summary">
         {location && location.toLowerCase() !== workMode?.toLowerCase() && <span>{location}</span>}{workMode && workMode !== 'Unknown' && <span>{workMode}</span>}
         {duration && <span>{duration.replace(/\b(Months?|Weeks?|Days?)\b/g, word => word.toLowerCase())}</span>}{stipendText && <span>{stipendText}</span>}{deadline && <span>Deadline: {deadline}</span>}
@@ -1221,7 +1366,7 @@ function OpportunityList({ items, compact = false, onEdit, onDelete, onReprocess
       {([['Required', structure.requiredSkills], ['Preferred', structure.preferredSkills], ['Eligibility', structure.eligibilityRequirements]] as const)
         .map(([label, fields]) => values(fields).length > 0 && <p key={label}><strong>{label}</strong> {values(fields).join(' · ')}</p>)}
       {structure.skillGroups?.map(group => <p key={group.evidence}><strong>{group.preferred ? 'Preferred · ' : ''}{group.type === 'any_of' ? `Any ${group.minimumRequired}` : 'All of'}</strong> {group.skills.join(' / ')}</p>)}
-      {(emails.length > 0 || urls.length > 0 || methods.length > 0 || profile) && <section className="apply-section">
+      {(emails.length > 0 || urls.length > 0 || methods.length > 0 || linkedIn || profile) && <section className="apply-section">
         <h4>How to apply</h4>
         {emails.map(email => <div key={email}>{email} <button type="button" onClick={event => {
           const button = event.currentTarget;
@@ -1230,7 +1375,6 @@ function OpportunityList({ items, compact = false, onEdit, onDelete, onReprocess
         {urls.map(url => <div key={url}><a href={url} target="_blank" rel="noreferrer">Open application · {new URL(url).hostname}</a></div>)}
         {methods.length > 0 && <p>{methods.join(' · ')}</p>}
         {instructions.map(instruction => <p key={instruction}>{instruction}</p>)}
-        {profile && <a href={profile} target="_blank" rel="noreferrer">Open author profile</a>}
       </section>}
       <span className="ai-status">AI: {(item.aiEnrichmentStatus ?? 'not-analyzed').replaceAll('-', ' ')}{item.aiEnrichmentStatus === 'ai-enriched' && item.aiWarnings?.length ? ' · notes available' : ''}</span>
       {item.capture?.completeness === 'possibly-truncated' && <p>Post may be incomplete. Expand it on LinkedIn and recapture.</p>}
@@ -1241,7 +1385,7 @@ function OpportunityList({ items, compact = false, onEdit, onDelete, onReprocess
           ?.map(({ severity, message }, index) => <p className="ai-warning" key={`${index}-${message}`}>{severity} · {message}</p>)}
       </details> : null}
       <OpportunityEvidence item={item} />
-      <div className="card-footer"><span>{item.authorName ? `By ${item.authorName}` : 'Author unavailable'}</span>{!compact && <div className="card-actions">
+      <div className="card-footer"><span>{!linkedIn && item.authorName ? `By ${item.authorName}` : ''}</span>{!compact && <div className="card-actions">
         {onRecapture && item.originalUrl && <button onClick={() => onRecapture(item.id)}>Recapture</button>}
         {item.originalUrl && <button onClick={() => window.open(item.originalUrl, '_blank', 'noopener,noreferrer')} title="Open LinkedIn post">in</button>}
         {onReprocess && <button onClick={() => onReprocess(item.id)} title="Reprocess opportunity">↻</button>}

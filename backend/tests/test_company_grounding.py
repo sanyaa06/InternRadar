@@ -10,7 +10,7 @@ from app.routers import contacts, discovery
 from app.services import company_grounding, company_research
 from app.services.company_grounding import collect_grounding, resolve_website
 from app.services.company_research import ResearchOptions, ResearchService, evidence_snapshot
-from app.services.discovery import DiscoveryStore, Preferences, now
+from app.services.discovery import DiscoveryStore, Preferences, digest, now
 from app.services.discovery_intent import parse_intent
 from app.services.discovery_sources import Candidate
 from app.services.discovery_web import SearchHit, normalize_hit
@@ -202,3 +202,64 @@ def test_reads_and_standard_contact_discovery_do_not_search(setup):
     assert provider.calls == []
     run = ContactStore(store).runs(cid, kind="discovery")[0]
     assert run["ai_requests"] == 0 and run["errors"]
+
+
+@pytest.mark.asyncio
+async def test_branded_careers_result_can_lead_to_permitted_identity_proof(setup, monkeypatch):
+    from app.services import company_grounding
+
+    store, cid, _ = setup
+    company = store.companies(cid)[0]
+    hit = SearchHit("Open roles", "https://careers.cedarlabs.ai/job/123", "Browse open roles.", now().isoformat())
+    assert resolve_website(company, [hit]) == (None, None)
+
+    async def pages(root, mode):
+        assert root == OFFICIAL
+        return [{"url": OFFICIAL, "quote": PRODUCT}]
+
+    monkeypatch.setattr(company_grounding, "collect_pages", pages)
+    output = {}
+    assert (await company_grounding.corroborate_leads(store, company, [hit], output))[0] == OFFICIAL
+    assert output["identity_checks"][0]["result"] == "Corroborated"
+
+
+def test_captured_hiring_evidence_cannot_support_company_overview():
+    from app.services.company_research import Generation, validate_generation
+
+    quote = "ExamplePay is hiring Java engineers for its recruitment drive."
+    evidence = [{"id": "S1", "quote": quote, "fields": ["Hiring: Captured post (vacancy status unverified)"]}]
+    generation = Generation.model_validate({"items": [
+        {"section": "overview", "text": quote, "refs": ["S1"]},
+        {"section": "hiring_evidence", "text": quote, "refs": ["S1"]},
+    ]})
+    accepted, rejected = validate_generation(generation, evidence, "")
+    assert rejected == 1
+    assert [item["section"] for item in accepted] == ["hiring_evidence"]
+
+
+def test_profile_sections_support_default_local_profile_without_duplicate_data():
+    from app.services.company_research import career_research_sections, research_excerpt
+    from app.services.research_profile import CareerDetails, Profile, Project
+
+    profile = Profile(roles=["Backend engineer"], projects=[Project(name="Payment queue", technologies=["SQL"])],
+                      career=CareerDetails(email="private@example.test", skills=["Python"]))
+    sections = career_research_sections(profile)
+    assert "Payment queue" in sections["projects"]
+    assert research_excerpt(profile, ["roles", "skills"]) == "Roles: Backend engineer\nSkills: Python"
+    assert "private@example.test" not in research_excerpt(profile, list(sections))
+
+
+def test_partial_grounding_warning_does_not_make_new_report_stale(setup):
+    from app.services.company_research import ResearchReport
+
+    store, cid, _ = setup
+    company = store.companies(cid)[0]
+    service = ResearchService(store)
+    timestamp = now().isoformat()
+    report = ResearchReport(id="fixture", company_id=cid, mode="quick", provider="groq", model="fixture",
+                            status="partial", created=timestamp, updated=timestamp,
+                            company_hash=service.hash_company(evidence_snapshot(company)),
+                            profile_hash=digest(""), profile_shared=False, cache_key="fixture",
+                            source_mode="web", warnings=["Official website could not be corroborated."],
+                            grounding={"queries": [{"status": "cached"}]})
+    assert service.view(report, company)["stale"] is False

@@ -20,10 +20,10 @@ function opportunity(): Opportunity {
 }
 
 describe('Phase 2B AI merge', () => {
-  it('clears an offline Google employer guess supported only by a Google Forms mention', () => {
+  it('does not infer an employer from a Google Forms mention', () => {
     const text = 'Student Research Internships are open. Apply through Google Forms.';
     const record = { ...opportunity(), text, rawText: text, structured: extractStructuredOpportunity({ text }) };
-    expect(record.structured.hiringCompanyName?.value).toBe('Google');
+    expect(record.structured.hiringCompanyName).toBeUndefined();
     const result = mergeAIExtraction(record, { hiring_company_name: null }, []);
     expect(result.structured.hiringCompanyName).toBeUndefined();
     expect(result.structured.companyType.value).toBe('Unknown');

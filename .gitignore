@@ -20,6 +20,9 @@ backend/.env
 backend/.env.*
 !backend/.env.example
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.radar-checkpoints.lock
 *.db
 __pycache__/
 *.py[cod]
@@ -37,3 +40,9 @@ __pycache__/
 *.njsproj
 *.sln
 *.sw?
+
+# Playwright QA output
+/test-results/
+/playwright-report/
+/qa-report/
+/playwright-visual-report/

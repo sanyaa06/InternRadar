@@ -171,3 +171,43 @@ def test_explicit_ai_passage_suggestions_are_grounded_and_cached(tmp_path, monke
     assert [item["name"] for item in first["suggestions"]] == ["Vutto"]
     assert first["ai_requests"] == 1 and second["ai_requests"] == 0 and len(calls) == 1
     assert store.companies() == []
+
+
+def test_radar_tavily_can_run_without_catalog_and_soft_geography(tmp_path, monkeypatch):
+    store = DiscoveryStore(tmp_path / "radar.sqlite")
+    store.initialize()
+    store.set_source_choice("aipost-search", False)
+    query = "startups in delhi"
+    provider = FixtureSearch(hit("Startup directory", DIRECTORY))
+    monkeypatch.setattr(discovery, "store", store)
+    monkeypatch.setattr(discovery_search, "configured_providers", lambda: {"tavily": provider})
+    run = store.new_run()
+    run["radar_web_queries"] = [query]
+    charges = []
+    asyncio.run(discovery.execute(run, options=discovery.ScanOptions(query=query, mode="balanced", channels=["search"]),
+                                  radar_budget=(lambda: True, lambda: charges.append(1))))
+    assert provider.calls == [query]
+    assert "aipost-search" not in run["sources"]
+    assert {company["name"] for company in store.companies()} >= {"Hudle", "Vutto"}
+    assert len(charges) == 1
+
+
+def test_radar_keeps_ambiguous_list_mentions_for_verification_and_rejects_hype():
+    document = hit("Top AI startups", """# Top AI startups
+## Pocket Model
+Pocket Model is a cutting-edge startup pushing the boundaries of artificial intelligence.
+## Field Relay
+Field Relay is a robotics company that builds control software for crop sprayers.
+""")
+    intent = parse_intent("software") | {"radar_evidence": True, "exploratory": True}
+    _, companies, review, rejected = extract_document(document, intent, {})
+    assert not companies
+    assert any(row["name"] == "Field Relay" and "identity" in row["reason"] for row in review)
+    assert any(row["name"] == "Pocket Model" and "concrete product" in row["reason"] for row in rejected)
+
+
+def test_radar_uses_company_specific_funding_evidence():
+    document = hit("Packet Workshop raises seed funding", "Packet Workshop is a software startup based in Pune that builds API testing software. Packet Workshop raised a seed funding round.")
+    intent = parse_intent("software") | {"radar_evidence": True, "exploratory": True}
+    _, companies, _, _ = extract_document(document, intent, {})
+    assert [company.name for company in companies] == ["Packet Workshop"]

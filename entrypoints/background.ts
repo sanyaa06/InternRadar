@@ -1,3 +1,6 @@
+import { canConnectLinkedIn } from '@/src/utils/picker';
+import { applications, APPLICATION_STORAGE_KEY } from '@/src/storage/applications';
+import { syncRadarTracker } from '@/src/intelligence/companyRadar';
 import { getOpportunities, recaptureOpportunity, recoverInterruptedAnalyses, saveOpportunity, updateOpportunityIf } from '@/src/storage/opportunities';
 import type { OpportunityDraft } from '@/src/types/opportunity';
 import { mergeAIExtraction } from '@/src/intelligence/mergeAI';
@@ -10,6 +13,14 @@ declare const chrome: typeof browser;
 
 export default defineBackground(() => {
   registerSelectionMenu(browser);
+  let trackerSync = Promise.resolve();
+  const syncTracker = () => {
+    trackerSync = trackerSync.then(() => applications.list()).then(syncRadarTracker).then(() => undefined).catch(() => undefined);
+  };
+  syncTracker();
+  browser.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[APPLICATION_STORAGE_KEY]) syncTracker();
+  });
   void recoverInterruptedAnalyses();
   const useToolbarPopup = () => {
     void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => undefined);
@@ -19,13 +30,19 @@ export default defineBackground(() => {
 
   browser.runtime.onMessage.addListener((message: unknown) => {
     const recapture = message as { type?: string; id?: string; tabId?: number } | null;
-    if (recapture?.type === 'RECAPTURE_OPPORTUNITY' && typeof recapture.id === 'string' && typeof recapture.tabId === 'number') {
+    if ((recapture?.type === 'RECAPTURE_OPPORTUNITY' || recapture?.type === 'RETRY_LINKEDIN_AUTHOR') && typeof recapture.id === 'string' && typeof recapture.tabId === 'number') {
       const { id, tabId } = recapture;
       return (async () => {
         const record = (await getOpportunities()).find(item => item.id === id);
         if (!record?.originalUrl) return false;
         const reply = await browser.tabs.sendMessage(tabId, { type: 'RECAPTURE_LINKEDIN_POST', originalUrl: record.originalUrl }) as { draft?: OpportunityDraft };
-        return reply?.draft ? recaptureOpportunity(id, reply.draft) : false;
+        const draft = reply?.draft;
+        if (recapture.type === 'RECAPTURE_OPPORTUNITY') return draft ? recaptureOpportunity(id, draft) : false;
+        if (!draft?.linkedInAuthor?.originalProfileVerified || !draft.authorProfileUrl || !draft.authorName ||
+            record.authorName?.trim().toLocaleLowerCase() !== draft.authorName.trim().toLocaleLowerCase()) return false;
+        return updateOpportunityIf(id, item => item.originalUrl === record.originalUrl && item.authorName === record.authorName &&
+          item.linkedInAuthor?.profileSource !== 'manual',
+        item => ({ ...item, authorProfileUrl: draft.authorProfileUrl, linkedInAuthor: draft.linkedInAuthor }));
       })().catch(() => false);
     }
     if (isCaptureMessage(message)) {
@@ -65,9 +82,9 @@ const reinjectionsInFlight = new Map<number, Promise<{ ok: boolean; reason?: str
 function reinjectLinkedInContent(tabId: number): Promise<{ ok: boolean; reason?: string }> {
   const pending = reinjectionsInFlight.get(tabId);
   if (pending) return pending;
-  const request = chrome.scripting.executeScript({
-    target: { tabId },
-    files: ['/content-scripts/content.js'],
+  const request = browser.tabs.get(tabId).then(tab => {
+    if (!tab.url || !canConnectLinkedIn(tab.url)) throw new Error('Open a supported LinkedIn page before reconnecting.');
+    return chrome.scripting.executeScript({ target: { tabId }, files: ['/content-scripts/content.js'] });
   }).then(() => ({ ok: true })).catch((caught: unknown) => ({
     ok: false,
     reason: caught instanceof Error ? caught.message : 'Could not reinject the LinkedIn content script.',
@@ -119,7 +136,7 @@ async function analyzeStoredOpportunity(opportunityId: string, force = false): P
 
     const payload = await analyzeWithBackend({
       raw_post_text: opportunity.rawText ?? opportunity.text,
-      author_metadata: { name: opportunity.authorName, profile_url: opportunity.authorProfileUrl },
+      author_metadata: { name: opportunity.authorName, profile_url: opportunity.linkedInAuthor?.originalProfileVerified ? opportunity.authorProfileUrl : undefined },
       company_metadata: { name: opportunity.companyName },
       original_permalink: opportunity.originalUrl,
       captured_application_links: opportunity.externalLinks ?? [],

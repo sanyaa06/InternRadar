@@ -61,6 +61,16 @@ def normalized(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+def clean_person_name(name):
+    words = name.split()
+    if words and normalized(words[0]).rstrip(".") in {"dr", "mr", "mrs", "ms", "prof"}:
+        words = words[1:]
+    half = len(words) // 2
+    if half >= 2 and len(words) % 2 == 0 and normalized(" ".join(words[:half])) == normalized(" ".join(words[half:])):
+        words = words[:half]
+    return " ".join(words)
+
+
 def valid_name(name):
     words = name.split()
     return 2 <= len(words) <= 6 and all(re.fullmatch(r"[^\W\d_][^\W\d_.'’\-]*\.?", word) and word[0].isupper() for word in words)
@@ -140,6 +150,7 @@ class ContactInput(BaseModel):
 
 
 def person(name, title, quote, url, *, profiles=(), emails=(), published=None):
+    name = clean_person_name(name)
     history = "Historical" if HISTORICAL.search(quote + " " + title) else "Current as sourced" if re.search(
         r"\b(?:current(?:ly)?|serves as|is (?:the |a )?)\b", quote, re.I) else "Unconfirmed"
     evidence = {"quote": quote[:600], "url": url, "title": title, "status": history, "published": published,
@@ -481,6 +492,15 @@ def rank_contact(contact, company, target_roles=()):
             "Hiring manager": 58, "University recruiter": 48}.get(kind, 18)
     score = base
     reasons = [f"{kind} role relevance"]
+    if contact.get("origin") == "Captured hiring-post author":
+        score += 24
+        reasons.append("Authored the captured hiring post")
+    if company.get("category") in {"Big Tech", "Established enterprise"} or company.get("maturity") == "mature":
+        if kind in {"Recruiter", "Talent acquisition", "University recruiter", "Hiring manager"}:
+            score += 18
+            reasons.append("Recruitment route for an established organization")
+        elif kind in {"Founder", "Technical co-founder", "CTO"}:
+            score -= 20
     if size is not None and size <= 10:
         if kind in {"Technical co-founder", "CTO", "Founding engineer", "Founder", "Co-founder"}:
             score += 12
@@ -539,7 +559,7 @@ def rank_contact(contact, company, target_roles=()):
         missing.append("Confirmed current role")
     return {"category": kind, "score": max(0, min(100, score)), "reasons": reasons, "missing": missing,
             "freshness": freshness, "outreach_angle":
-                "As a computer science student, mention one relevant project and propose a small test, integration, or prototype. Ask whether the team considers technical internships."}
+                "Mention one relevant project and propose a small test, integration, or prototype when appropriate."}
 
 
 def fingerprints(contact):
@@ -558,6 +578,19 @@ def conflicting_profiles(left, right):
     return False
 
 
+def unique_contact_evidence(items):
+    return list({digest(item): item for item in items}.values())
+
+
+def corroborates(left, right):
+    return bool(set(left["profiles"]) & set(right["profiles"]) or
+                {value.casefold() for value in left["emails"]} & {value.casefold() for value in right["emails"]} or
+                normalized(left["title"]) == normalized(right["title"]) and (
+                    {item["url"] for item in left["evidence"] if item["url"]} &
+                    {item["url"] for item in right["evidence"] if item["url"]}
+                ))
+
+
 class ContactStore:
     def __init__(self, store):
         self.store = store
@@ -565,7 +598,18 @@ class ContactStore:
     def list(self, company, saved=False):
         with self.store.connect() as db:
             rows = db.execute("SELECT data FROM professional_contacts WHERE company=? AND deleted=0", (company["id"],)).fetchall()
-            channels = db.execute("SELECT data FROM company_contact_channels WHERE company=?", (company["id"],)).fetchall()
+            channels = [json.loads(row["data"]) for row in db.execute(
+                "SELECT data FROM company_contact_channels WHERE company=?", (company["id"],))]
+            parents = [item for item in company.get("relationships", []) if item["kind"] == "Parent organization"]
+            for parent in parents:
+                possible = [row for row in db.execute("SELECT id,name FROM companies WHERE id<>?", (company["id"],))
+                            if normalized(row["name"]) == normalized(parent["name"])]
+                if len(possible) != 1:
+                    continue
+                for row in db.execute("SELECT data FROM company_contact_channels WHERE company=?", (possible[0]["id"],)):
+                    channel = json.loads(row["data"])
+                    if channel["kind"] in {"Recruitment email", "Careers page"}:
+                        channels.append(channel | {"organization": parent["name"], "relationship_source": parent["source_url"]})
         roles = self.store.profile().roles
         contacts = []
         for row in rows:
@@ -573,7 +617,25 @@ class ContactStore:
             if not saved or contact["saved"]:
                 contacts.append(contact | rank_contact(contact, company, roles))
         contacts.sort(key=lambda item: (-item["score"], item["name"].casefold()))
-        return {"contacts": contacts, "channels": [json.loads(row["data"]) for row in channels],
+        # Retain historical rows and linked IDs while suppressing evidenced accessibility duplicates.
+        suppressed = set()
+        for contact in contacts:
+            clean = clean_person_name(contact["name"])
+            if normalized(clean) == normalized(contact["name"]):
+                continue
+            canonical = next((item for item in contacts if normalized(item["name"]) == normalized(clean)
+                              and corroborates(item, contact) and not conflicting_profiles(item["profiles"], contact["profiles"])), None)
+            if canonical and not (contact["saved"] or contact["user_corrections"] or contact.get("notes") or
+                                  contact.get("outreach") != "Not contacted"):
+                canonical["evidence"] = unique_contact_evidence(canonical["evidence"] + contact["evidence"])
+                if "role_status" not in canonical["user_corrections"] and canonical["role_status"] == "Unconfirmed":
+                    canonical["role_status"] = contact["role_status"]
+                for field in ("profiles", "emails"):
+                    if field not in canonical["user_corrections"]:
+                        canonical[field] = list(dict.fromkeys(canonical[field] + contact[field]))
+                suppressed.add(contact["id"])
+        contacts = [item for item in contacts if item["id"] not in suppressed]
+        return {"contacts": contacts, "channels": channels,
                 "latest_run": next(iter(self.runs(company["id"], kind="discovery")), None),
                 "latest_analysis": next(iter(self.runs(company["id"], kind="analysis")), None)}
 
@@ -599,8 +661,8 @@ class ContactStore:
                     if conflicting_profiles(old["profiles"], candidate["profiles"]):
                         continue
                     # Exact name plus a corroborating title, profile or published email.
-                    if (normalized(old["title"]) == normalized(candidate["title"]) or
-                        any(normalized(item["title"]) == normalized(candidate["title"]) for item in old["evidence"]) or
+                    if (corroborates(old, candidate) or (normalized(old["title"]) and normalized(old["title"]) == normalized(candidate["title"]) and not candidate.get("origin")) or
+                        any(item["title"] and normalized(item["title"]) == normalized(candidate["title"]) and item["url"] in {e["url"] for e in candidate["evidence"]} for item in old["evidence"]) or
                         set(old["profiles"]) & set(candidate["profiles"]) or
                         {value.casefold() for value in old["emails"]} & {value.casefold() for value in candidate["emails"]}):
                         matches.append(row)

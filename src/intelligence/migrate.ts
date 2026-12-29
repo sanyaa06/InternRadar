@@ -49,6 +49,20 @@ export function migrateOpportunity(record: Opportunity): Opportunity {
     ? record.schemaVersion === OPPORTUNITY_SCHEMA_VERSION ? record.structured : refineFields({ ...extracted, ...record.structured }, draft)
     : extracted;
   const corrected = { ...structured };
+  if (record.extractionVersion !== EXTRACTION_VERSION) {
+    if (extracted.hiringCompanyName?.method === 'explicit-hiring-subject') {
+      corrected.hiringCompanyName = extracted.hiringCompanyName;
+      corrected.companyType = extracted.companyType;
+    }
+    corrected.recruitmentEvent ??= extracted.recruitmentEvent;
+    corrected.authorEmployer ??= extracted.authorEmployer;
+    if (record.aiEnrichmentStatus !== 'ai-enriched' && !record.selectionText) {
+      corrected.roleTitles = extracted.roleTitles;
+      corrected.mentionedSkills = extracted.mentionedSkills;
+      corrected.requiredSkills = extracted.requiredSkills;
+      corrected.preferredSkills = extracted.preferredSkills;
+    }
+  }
   for (const key of Object.keys(record.userCorrections ?? {})) {
     if (key in structured && key !== 'applicationUrls') {
       Object.assign(corrected, { [key]: record.structured?.[key as keyof StructuredFields] ?? record.userCorrections[key] });
@@ -59,7 +73,7 @@ export function migrateOpportunity(record: Opportunity): Opportunity {
     ...record,
     rawText: source,
     text: record.text ?? source,
-    extractionVersion: record.extractionVersion || EXTRACTION_VERSION,
+    extractionVersion: EXTRACTION_VERSION,
     schemaVersion: OPPORTUNITY_SCHEMA_VERSION,
     structured: corrected,
     userCorrections: record.userCorrections ?? {},

@@ -71,10 +71,17 @@ export function createDraft(context: ComposeContext): OutreachDraft {
     purpose: context.purpose ?? (context.advertised ? 'Advertised internship' : 'Speculative outreach'), mode: 'manual' };
 }
 
-export function templateDraft(draft: OutreachDraft) {
+export function templateDraft(draft: OutreachDraft, profile?: CareerProfile) {
+  const career = profile?.career.local_template ? profile.career : undefined;
   const greeting = draft.contact ? `Hi ${draft.contact},` : 'Hello,';
   const place = draft.company || '[company]';
-  const role = draft.role || 'a technical internship';
+  const target = draft.role || (career && profile?.roles[0]);
+  const role = target || 'the role';
+  const goal = career?.opportunity_types[0]?.toLowerCase();
+  const interest = target ? `opportunities in ${target}` : goal ? `${goal} opportunities` : 'career opportunities';
+  const about = career?.current_role ? `My current role is ${career.current_role}.`
+    : career?.degree && career.stage === 'Student' ? `I’m studying ${career.degree}${career.field_of_study ? ` in ${career.field_of_study}` : ''}.`
+    : career?.degree ? `My degree is ${career.degree}${career.field_of_study ? ` in ${career.field_of_study}` : ''}.` : '';
   const advertised = draft.advertised && draft.purpose === 'Advertised internship';
   const followUp = draft.purpose === 'Follow-up' || draft.purpose === 'Recruiter reply';
   const appliedIntroduction = draft.applicationConfirmed === true && draft.purpose === 'Follow-up introduction after applying';
@@ -84,15 +91,20 @@ export function templateDraft(draft: OutreachDraft) {
       ? `I saw ${place}'s recent growth announcement and would be interested in discussing a potential technical internship opportunity as the team develops.`
       : draft.linkedinSignalCategory === 'Engineering or technical discussion'
         ? `I enjoyed learning about ${place}'s recent engineering discussion and would like to explore whether I could contribute through a technical internship.`
-        : `I am interested in learning whether ${place} considers technical interns for Summer 2027.`;
+        : `I would like to learn about ${interest} at ${place}.`;
   const opener = appliedIntroduction ? `I applied for ${role} at ${place} through ${draft.applicationPlatform || 'the listed application channel'} and wanted to introduce myself.`
     : followUp ? 'Thanks for considering my note. [Add your response or follow-up here.]'
-    : draft.purpose === 'Referral request' ? `Would you be comfortable pointing me to the right person for technical internship opportunities at ${place}?`
-      : advertised ? `I’m a computer science student and would like to apply for ${role} at ${place}.`
-        : draft.linkedinPostText ? signalOpener : `I’m a computer science student interested in technical internship opportunities at ${place} for Summer 2027.`;
+    : draft.purpose === 'Referral request' ? `Would you be comfortable pointing me to the right person for ${interest} at ${place}?`
+      : advertised ? `I would like to apply for ${target || 'the advertised internship'} at ${place}.`
+        : draft.linkedinPostText ? signalOpener : `I’m interested in ${interest} at ${place}.`;
+  const extra = [about, career && availability(career) ? `Availability: ${availability(career)}` : ''].filter(Boolean).join('\n');
+  const signature = career?.signature || career?.full_name || career?.display_name || '[Your name]';
+  const links = [career?.github, career?.portfolio].filter(Boolean).join('\n');
   return {
-    subject: draft.subject || (appliedIntroduction ? `Introduction after applying for ${role}` : followUp ? 'Following up on internship outreach' : advertised ? `Application for ${role}` : 'Summer 2027 technical internship inquiry'),
-    body: `${greeting}\n\n${opener}\n\n[Add one relevant project and what you could contribute.]\n\nThank you for your time,\n[Your name]`,
+    subject: draft.subject || (appliedIntroduction ? `Introduction after applying for ${role}` : followUp ? 'Following up on my note'
+      : advertised ? `Application for ${target || 'the advertised internship'}` : target ? `Inquiry about ${target} opportunities` : 'Career opportunity inquiry'),
+    body: [greeting, opener, extra, '[Add one relevant project and what you could contribute.]',
+      ['Thank you for your time,', signature, links].filter(Boolean).join('\n')].filter(Boolean).join('\n\n'),
   };
 }
 
@@ -195,3 +207,4 @@ export async function gmailContext(applications: unknown[]) {
 export async function gmailSettings(periodic: boolean, interval = 15, followupDays = 7) {
   return outreachApi<unknown>('/settings', 'PUT', { periodic, interval, followup_days: followupDays });
 }
+import { availability, type CareerProfile } from './careerProfile';

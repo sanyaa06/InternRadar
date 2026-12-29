@@ -11,8 +11,8 @@ interface Contact extends ProfessionalOutreachContact {
   user_corrections: Record<string, unknown>;
   evidence: { url: string | null; quote: string; title: string; status: string; published?: string }[];
 }
-interface Channel { id: string; kind: string; value: string; url: string; quote: string }
-interface Run {
+interface Channel { organization?: string; relationship_source?: string; id: string; kind: string; value: string; url: string; quote: string }
+interface Run { profile_candidates?: { url: string; source: string; title: string }[];
   id: string; kind: 'analysis' | 'discovery'; progress: string; status: string; completed?: string; sources: string[];
   errors: string[]; contacts_found: number; cache_hits: number; ai_requests: number;
   pages_retrieved?: number; emails_extracted?: number; emails_accepted?: number; emails_rejected?: number;
@@ -46,8 +46,9 @@ function SourceLink({ url, label }: { url?: string | null; label: string }) {
   return href ? <a href={href} target="_blank" rel="noreferrer">{label}</a> : null;
 }
 
-export function ContactIntelligence({ draft, records, onTrack, initiallyOpen = false }: {
+export function ContactIntelligence({ draft, records, onTrack, initiallyOpen = false, authorLead }: {
   initiallyOpen?: boolean;
+  authorLead?: { name: string; linkedin?: string };
   draft: ApplicationDraft & { startupId: string }; records: Application[]; onTrack: (draft: ApplicationDraft) => void;
 }) {
   const companyId = draft.startupId;
@@ -130,7 +131,7 @@ export function ContactIntelligence({ draft, records, onTrack, initiallyOpen = f
   const refresh = async () => setData(await api<ContactResponse>(base));
   const copy = (value: string) => void navigator.clipboard.writeText(value)
     .then(() => setNotice('Email copied.'), () => setError('Could not copy the email.'));
-  const startDiscovery = (refreshContacts: boolean) => runAction(async () => {
+  const startDiscovery = (refreshContacts: boolean, targetAuthor?: string) => runAction(async () => {
     const tracker_contacts = useTracker ? records.filter(record => record.startupId === companyId)
       .flatMap(record => record.contacts).filter(item => item.name).slice(0, 20)
       .map(item => {
@@ -142,9 +143,10 @@ export function ContactIntelligence({ draft, records, onTrack, initiallyOpen = f
           linkedin: host === 'linkedin.com' && /^\/in\/[a-z0-9%_-]+\/?$/i.test(profileUrl!.pathname) ? href : '',
           github: host === 'github.com' && /^\/[a-z0-9-]+\/?$/i.test(profileUrl!.pathname) ? href : '' };
       }) : [];
-    setRun(await api<Run>(base + '/discover', 'POST', { official_pages: officialPages,
+    setRun(await api<Run>(base + '/discover', 'POST', { official_pages: targetAuthor ? false : officialPages,
+      target_author: targetAuthor,
       web_search: webSearch && !emailOnly && !extended, email_only: emailOnly,
-      extended, refresh: refreshContacts, tracker_contacts }));
+      extended, refresh: refreshContacts, tracker_contacts: authorLead ? [authorLead, ...tracker_contacts].slice(0, 20) : tracker_contacts }));
   });
   function saveContact(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -194,13 +196,19 @@ export function ContactIntelligence({ draft, records, onTrack, initiallyOpen = f
         {recent && <button className="secondary-button" disabled={busy || recent.status === 'running'} onClick={() => void startDiscovery(true)}>Refresh contacts</button>}
         <button className="secondary-button" onClick={() => setEditor('new')}>Add contact</button>
       </div>
-      {recent && <p aria-live="polite">{recent.progress} · {recent.contacts_found} contacts · {recent.sources.length} sources · {recent.cache_hits} cache hits{recent.completed ? ` · ${new Date(recent.completed).toLocaleString()}` : ''}</p>}
-      {recent?.grounding && <p>{recent.grounding.credits} Tavily credits · 0 AI requests</p>}
-      {!!recent?.grounding?.queries.length && <details><summary>Public searches</summary>
-        <ul>{recent.grounding.queries.map(item => <li key={item.query}>{item.query} · {item.status}</li>)}</ul>
+      {recent && <p aria-live="polite">{recent.progress} · {recent.contacts_found} contacts</p>}
+      {authorLead && <button className="secondary-button" disabled={busy || !data?.grounding?.available}
+        onClick={() => void startDiscovery(false, authorLead.name)}>Find {authorLead.name}’s profile · up to 1 credit</button>}
+      {!!recent?.profile_candidates?.length && <section aria-label="Possible profiles">
+        <p>Review these possible matches before using a profile.</p>
+        {recent.profile_candidates.map(item => <p key={item.url}><SourceLink url={item.url} label={item.title} /></p>)}
+      </section>}
+      {recent && <details><summary>Contact discovery diagnostics</summary>
+        <p>{recent.sources.length} sources · {recent.cache_hits} cache hits · {recent.grounding?.credits ?? 0} Tavily credits</p>
+        {recent.grounding?.queries.map(item => <p key={item.query}>{item.query} · {item.status}</p>)}
+        {recent.sources.map(source => <p key={source}><SourceLink url={source} label={source} /></p>)}
+        {recent.errors.map(message => <p key={message}>{message}</p>)}
       </details>}
-      {!!recent?.sources.length && <details><summary>Sources checked</summary><ul>{recent.sources.map(source => <li key={source}><SourceLink url={source} label={source} /></li>)}</ul></details>}
-      {recent?.errors.map(message => <p key={message}>{message}</p>)}
       {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
       {editor && <form className="discovery-form" onSubmit={saveContact} key={editing?.id ?? 'new'}>
         <h4>{editing ? 'Edit contact' : 'Add professional contact'}</h4>
@@ -221,7 +229,7 @@ export function ContactIntelligence({ draft, records, onTrack, initiallyOpen = f
           <button type="button" className="secondary-button" onClick={() => setEditor(undefined)}>Cancel</button></div>
       </form>}
       {!!data?.channels.length && <section><h4>Company contact channels</h4>
-        {data.channels.map(channel => <p key={channel.id}>{channel.kind} · {applicationLink(channel.value) ?
+        {data.channels.map(channel => <p key={channel.id}>{channel.organization && `Alternative via ${channel.organization} · `}{channel.kind} · {applicationLink(channel.value) ?
           <SourceLink url={channel.value} label="Open official page" /> : <>{channel.value} <button className="secondary-button" onClick={() => copy(channel.value)}>Copy</button></>}
           {' · '}<SourceLink url={channel.url} label="Source" /></p>)}
       </section>}
@@ -235,7 +243,11 @@ export function ContactIntelligence({ draft, records, onTrack, initiallyOpen = f
           <p>{contact.title || 'Role unconfirmed'} · {draft.company} · {contact.role_status}</p>
           <p>{contact === first ? 'Recommended first contact · ' : ''}Outreach relevance {Math.max(0, contact.score - outreachPenalty(contact))}/100 · {contact.freshness}</p>
           {contact.emails.length ? <p>{contact.emails.join(' · ')}</p> : <p className="muted">No published email</p>}
-          <ComposeEmailButton context={{ company: draft.company, companyId: draft.startupId, startupId: draft.startupId, role: draft.role, contact: contact.name, contactRole: contact.title, recipients: contact.emails, purpose: 'Founder or CTO outreach' }} />
+          {contact.profiles.map(url => <p key={url}><SourceLink url={url} label={contact.origin === 'Captured hiring-post author' ? 'Open captured profile' : 'Open professional profile'} /></p>)}
+          {!contact.profiles.length && <button className="secondary-button" disabled={busy || !data?.grounding?.available}
+            onClick={() => void startDiscovery(false, contact.name)}>Find professional profile · up to 1 credit</button>}
+          <ComposeEmailButton label={contact.emails.length ? 'Compose email' : 'Draft email · recipient needed'}
+            context={{ company: draft.company, companyId: draft.startupId, startupId: draft.startupId, role: draft.role, contact: contact.name, contactRole: contact.title, recipients: contact.emails, purpose: 'Speculative outreach' }} />
           <details><summary>Contact evidence and actions</summary>
           <p>{contact.reasons.join(' · ')}</p>
           {outreachPenalty(contact) > 0 && <p>Previous outreach in Tracker lowers this contact’s priority.</p>}

@@ -37,3 +37,10 @@ describe('multi-platform source capture', () => {
     expect(classifyEmployment('Software Engineer')).toBe('Unknown');
   });
 });
+
+it('recognizes only this extension’s own workspace pages', async () => {
+  const { radarCapture } = await import('./sourceCapture');
+  const root = 'chrome-extension://example/';
+  expect(radarCapture(root + 'workspace.html?page=Today', root).kind).toBe('workspace');
+  expect(radarCapture('chrome-extension://different/workspace.html', root).kind).not.toBe('workspace');
+});

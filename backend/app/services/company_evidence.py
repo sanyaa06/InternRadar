@@ -139,3 +139,119 @@ def identity_review_reason(company):
     if INDIVIDUAL_PROJECT.search(company.get("description") or ""):
         return "The evidence describes an individual project. Verify whether a company operates it."
     return None
+
+
+def non_company_label(name):
+    """Identify headings and sentence fragments before checking positive identity evidence."""
+    label = " ".join(re.findall(r"\w+", name.casefold()))
+    return bool(not label or "?" in name or re.fullmatch(
+        r"(?:faq(?:s)?|frequently asked questions|about(?: us)?|conclusion|key takeaways|"
+        r"overview|definition|introduction|summary|finally|this|next|for the rest|read more|funding rounds?)", label
+    ) or re.match(r"^(?:(?:an?|the|this|these|those)\s+|(?:what|which|when|where|why|how)\s+|"
+                  r"(?:top|best)\s+(?:\d+\s+)?(?:startups|companies)|(?:recent|latest)\s+funding)", label))
+
+
+def scoped_company_proof(name, excerpt):
+    if non_company_label(name):
+        return False
+    # The caller's synthetic heading prefix is insufficient. Require a named claim.
+    return any(company_subject(part, (name,)) and substantive(part) and
+               not re.match(rf"^\s*{re.escape(name)}\s+(?:what|why|how|when|where)\b", part, re.I)
+               for part in re.split(r"(?<=[.!?])\s+|\n+", excerpt))
+
+
+WEB_DISCOVERY_SOURCES = {"tavily", "gdelt-doc"}
+PRODUCT_ENTITIES = {"emerging product", "independent developer project", "open-source project"}
+GENERIC_PITCH = re.compile(
+    r"\b(?:pushing the boundaries|cutting[- ]edge|revolutionizing|transforming industries|"
+    r"innovative solutions|leverag(?:es|ing) (?:the power of )?(?:ai|artificial intelligence))\b", re.I
+)
+PRODUCT_DETAIL = re.compile(
+    r"\b(?:builds?|develops?|offers?|provides?|sells?|operates?|automates?|enables?|"
+    r"deploys?|monitors?|detects?|processes?|designed for|used by)\b", re.I
+)
+EXCHANGE = r"(?:NYSE|Nasdaq|HKEX|Hong Kong Stock Exchange|London Stock Exchange|BSE|NSE)"
+PUBLIC_LISTING = (
+    rf"(?:(?:is|was) (?:a )?publicly (?:listed|traded)\b|"
+    rf"(?:(?:is|was) (?:listed|traded)|trades) on (?:the )?{EXCHANGE}\b|"
+    rf"\(\s*{EXCHANGE}\s*:\s*[A-Z0-9]{{1,10}}\s*\))"
+)
+
+
+def generic_company_pitch(text):
+    plain_claim = re.fullmatch(
+        r"[^.!?]{2,80}\s+is (?:an? )?(?:AI|artificial intelligence|technology|software) "
+        r"(?:company|start[- ]?up|business)[.!?]?",
+        text.strip(), re.I,
+    )
+    return bool(plain_claim or GENERIC_PITCH.search(text) and not PRODUCT_DETAIL.search(text))
+
+
+def listed_company_evidence(company, evidence):
+    names = (company["name"], *company.get("aliases", []))
+    domain = hostname(company.get("website")) or company.get("domain") or ""
+    for item in evidence:
+        host = hostname(item["url"])
+        if not host or not (host_in(host, {domain}) or host_in(host, PUBLISHER_HOSTS | {
+            "sec.gov", "nyse.com", "nasdaq.com", "hkex.com.hk", "londonstockexchange.com"
+        })):
+            continue
+        for sentence in re.split(r"(?<=[.!?])\s+|\n", item["excerpt"]):
+            if any(re.match(
+                rf'^\s*[*“"]*{re.escape(name)}(?:\s+(?:Inc\.?|Ltd\.?|PLC))?\s+{PUBLIC_LISTING}',
+                sentence, re.I,
+            ) for name in names):
+                return item["url"]
+    return None
+
+
+def is_product_lead(company):
+    return company.get("entity_type") in PRODUCT_ENTITIES and company.get("maturity") != "mature"
+
+
+def radar_source_issue(company):
+    sources = set(company.get("sources", []))
+    if sources and sources <= WEB_DISCOVERY_SOURCES:
+        if generic_company_pitch(company.get("description") or ""):
+            return "Web evidence is promotional and lacks a concrete product claim"
+        if not company.get("website") and LISTICLE.search(company.get("source_title") or ""):
+            return "Listicle mention lacks independent company identity evidence"
+    return None
+
+
+def radar_identity_issue(company):
+    if company.get("identity_review"):
+        return company["identity_review"]
+    if non_company_label(company["name"]):
+        return "Name is an article heading or descriptive fragment"
+    if (hostname(company.get("source_url")) in {"seedtable.com", "www.seedtable.com"}
+            and DIRECTORY_DESCRIPTOR.search(company["name"]) and not company.get("website")):
+        return "Directory industry may have been concatenated with the company name"
+    if company.get("website"):
+        return None
+    sources = set(company.get("sources", []))
+    if sources and sources <= WEB_DISCOVERY_SOURCES and not (
+        scoped_company_proof(company["name"], company.get("description") or "") or
+        any(field.get("excerpt", "").startswith(company["name"] + " · ") for field in company.get("evidence", []))
+    ):
+        return "Web-only record lacks positive company-specific evidence"
+    return None
+
+
+DIRECTORY_DESCRIPTOR = re.compile(
+    r"(?<=[a-z0-9])(?P<descriptor>Manufacturing|Agricultural technology|Medical imaging|Software as a service\b.*|"
+    r"Electric vehicle manufacturing|E-commerce|Financial technology|Financial services|Online marketplace|"
+    r"Logistics software|Healthcare technology|Enterprise software|Industrial automation)$"
+)
+
+
+def company_entity(company):
+    sources = set(company.get("sources", []))
+    if sources != {"show-hn"} or company.get("maturity") in {"early", "growing", "mature"}:
+        return "company"
+    description = company.get("description") or ""
+    if re.search(r"\bopen[- ]source\b", description, re.I):
+        return "open-source project"
+    if INDIVIDUAL_PROJECT.search(description):
+        return "independent developer project"
+    return "emerging product"

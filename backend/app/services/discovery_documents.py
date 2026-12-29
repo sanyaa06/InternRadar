@@ -3,7 +3,7 @@ import re
 from dataclasses import asdict, dataclass, replace
 
 from app.services.company_evidence import (
-    INDIVIDUAL_PROJECT, LISTICLE, PLATFORM_HOSTS, PUBLISHER_HOSTS, host_in, hostname, publisher_brand,
+    INDIVIDUAL_PROJECT, LISTICLE, PLATFORM_HOSTS, PUBLISHER_HOSTS, host_in, hostname, publisher_brand, non_company_label, scoped_company_proof, DIRECTORY_DESCRIPTOR, generic_company_pitch,
 )
 from app.services.discovery_intent import PLACES, STAGES, constraints_match, location_matches, normalize, topic_match
 from app.services.discovery_sources import Candidate, public_link
@@ -33,9 +33,6 @@ SUBJECT = re.compile(
     r"^(?P<name>[A-Z0-9][\w .&'’+-]{1,69}?)\s+(?i:is an?|was founded|has raised|raises|raised|"
     r"builds|develops|operates|offers|provides)\b")
 COMPANY_CONTEXT = re.compile(r"\b(?:companies|startups|startup directory|portfolio companies|company profiles)\b", re.I)
-SEEDTABLE_DESCRIPTOR = re.compile(
-    r"(?<=[a-z0-9])(?P<descriptor>Medical imaging|Software as a service.*|Electric vehicle manufacturing|"
-    r"E-commerce|Financial technology|Financial services|Online marketplace|Logistics software|Healthcare technology)$")
 MENTIONS = re.compile(r"\b(?:companies|startups) such as ([^.;:]{3,150}?)(?= (?:build|operate|are|develop|include)\b|[.;]|$)", re.I)
 DESCRIPTION = re.compile(r"\b(?:start[- ]?up|company|business|platform|provides|develops|builds|operates|"
                          r"founded|funding|software|solutions|marketplace|services|products?)\b", re.I)
@@ -108,7 +105,12 @@ def entries_from_tables(lines, source):
             continue
         fields = dict(zip(columns, cells))
         label = next(fields[key] for key in columns if key in {"startup", "name", "company", "company name", "startup name", "organization"})
-        glued = SEEDTABLE_DESCRIPTOR.search(clean(label)) if "seedtable.com" == hostname(source) else None
+        explicit_industry = next((clean(value) for key, value in fields.items() if key in {"industry", "sector", "focus area", "category"} and clean(value)), None)
+        glued = DIRECTORY_DESCRIPTOR.search(clean(label))
+        if glued and not (hostname(source) in {"seedtable.com", "www.seedtable.com"} or
+                          (explicit_industry and normalize(explicit_industry) == normalize(glued["descriptor"])) or
+                          (not explicit_industry and {"stage", "score"} <= fields.keys())):
+            glued = None
         name = name_text(clean(label)[:glued.start()] if glued else label)
         if not name:
             continue
@@ -141,26 +143,37 @@ def facts_from_text(name, excerpt, source, structured=False):
 def entries_from_sections(lines, source, company_context):
     active = None
     block = []
+
+    def entry(name, lines):
+        body = " ".join(lines)
+        facts = [part for part in re.split(r"(?<=[.!?])\s+|\n+", body) if scoped_company_proof(name, part)]
+        excerpt = " ".join(facts) if facts else f"{name} {body}".strip()
+        return facts_from_text(name, excerpt, source, company_context and bool(facts))
+
     for line in [*lines, "# End of excerpt"]:
         heading = HEADER.match(line)
         item = ITEM.match(line)
         if heading or item or line.startswith("|"):
             if active:
-                excerpt = " ".join([active, *block])
-                yield facts_from_text(active, excerpt, source, company_context and bool(DESCRIPTION.search(" ".join(block))))
+                yield entry(active, block)
             active, block = None, []
             if not (heading or item):
                 continue
             content = re.sub(r"^\d{1,3}[.)]\s+", "", (heading or item)[1])
             label, *description = re.split(r"\s*[–—:]\s+|\s+-\s+", content, maxsplit=1)
             active = name_text(label)
+            if non_company_label(label):
+                yield Entry(clean(label), "")
+                active = None
             if active:
                 block = [clean(part) for part in description]
+                if block and re.match(r"^(?:builds?|develops?|offers?|provides?|operates?|makes?|serves?|raises?|raised)\b",
+                                      block[0], re.I):
+                    block[0] = f"{active} {block[0]}"
         elif active and line.strip():
             block.append(clean(line))
             if len(block) == 2:
-                excerpt = " ".join([active, *block])
-                yield facts_from_text(active, excerpt, source, company_context and bool(DESCRIPTION.search(" ".join(block))))
+                yield entry(active, block)
                 active, block = None, []
 
 
@@ -256,6 +269,11 @@ def extract_document(hit, intent, known):
     entries.sort(key=lambda entry: (not bool(entry.location), not entry.structured, -len(entry.excerpt)))
     for entry in entries:
         identity = normalize(entry.name)
+        if non_company_label(entry.name):
+            if normalize(entry.name) == normalize(hit.title.split("|")[0]):
+                continue
+            rejected.append({"name": entry.name, "reason": "generic heading or descriptive fragment"})
+            continue
         if identity in seen or len(seen) >= MAX_ENTRIES:
             continue
         seen.add(identity)
@@ -292,6 +310,14 @@ def extract_document(hit, intent, known):
             missing_reason = "company identity needs verification"
         elif not constraints_match(static_intent, fields):
             missing_reason = "required company facts need verification"
+        if intent.get("radar_evidence") and generic_company_pitch(entry.excerpt):
+            rejected.append({"name": entry.name, "reason": "Promotional excerpt lacks a concrete product claim"})
+            continue
+        if intent.get("radar_evidence") and kind == "multi-company listicle":
+            if not entry.website:
+                missing_reason = "Listicle mention requires independent company identity evidence"
+            elif not scoped_company_proof(entry.name, entry.excerpt):
+                missing_reason = "Listicle mention lacks a company-specific claim"
         if missing_reason:
             review.append(asdict(entry) | {"reason": missing_reason, "confidence": "needs verification"})
             continue
@@ -309,7 +335,7 @@ def extract_document(hit, intent, known):
                                   location=entry.location, industry=entry.industry or base.industry,
                                   stage=entry.stage or base.stage, published=hit.published, retrieved=hit.retrieved,
                                   source_title=hit.title, field_evidence=tuple(fields_evidence), scoped_excerpt=True))
-    if not entries and single:
+    if not entries and single and not non_company_label(single.name):
         candidates.append(single)
     if not candidates and not review and not rejected:
         rejected.append({"reason": reason})

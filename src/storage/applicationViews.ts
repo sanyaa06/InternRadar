@@ -23,7 +23,7 @@ export function fromOpportunity(opportunity: Opportunity, roleId?: string): Appl
     method: APPLICATION_METHODS.find(method => methods.includes(method)) ??
       (fields.applicationEmails.length ? 'Email' : methods.some(method => /comment/i.test(method ?? '')) ? 'Comment' : undefined),
     contacts: opportunity.authorName || opportunity.authorProfileUrl
-      ? [{ name: opportunity.authorName, profileUrl: opportunity.authorProfileUrl, type: 'Other', source: 'Captured post author' }]
+      ? [{ name: opportunity.authorName, profileUrl: (opportunity.linkedInAuthor?.originalProfileVerified || opportunity.linkedInAuthor?.profileSource === 'manual') ? opportunity.authorProfileUrl : undefined, type: 'Other', source: 'Captured post author' }]
       : [],
     deadline: deadline && /^\d{4}-\d{2}-\d{2}$/.test(deadline) ? deadline : undefined,
   };

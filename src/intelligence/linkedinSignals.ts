@@ -1,3 +1,4 @@
+import { extractHiringCompany } from './extractOpportunity';
 import type { OpportunityDraft } from '@/src/types/opportunity';
 
 export type LinkedInSignalCategory =
@@ -37,9 +38,9 @@ export function classifyLinkedInSignal(text: string): LinkedInSignalCategory {
   const activeFullTime = /\b(?:we(?:'|’)re hiring|we are hiring|open position|job opening|full[- ]?time role|recruiting (?:for|a))\b/i.test(value) && !activeInternship;
   if (candidateSeeking) return 'Candidate seeking employment';
   if (historicalInternship && !activeInternship) return 'Historical internship experience';
-  if (activeInternship) return 'Internship announcement';
+  if (activeInternship && /\b(?:interns?|internship|internships)\b/i.test(value)) return 'Internship announcement';
   if (futureHiring) return 'Future hiring intention';
-  if (activeFullTime) return 'Full-time hiring announcement';
+  if (activeFullTime || activeInternship || /\b(?:is hiring|are hiring|(?:virtual|recruitment|hiring) drive)\b/i.test(value)) return 'Full-time hiring announcement';
 
   if (/\b(?:raised|funding|seed round|series [a-f]|pre[- ]?seed|fundraise|valuation)\b/.test(value)) return 'Funding announcement';
   if (/\b(?:launched|launching|released|rollout|beta launch|go(?:es)? live|product launch)\b/.test(value)) return 'Product launch';
@@ -107,6 +108,10 @@ export function extractLinkedInCompanyCandidates(draft: OpportunityDraft): Linke
     if (!existing) candidates.set(key, { name: clean, role, evidence: evidence.trim().slice(0, 240), sourceUrl });
   };
 
+  const hiring = extractHiringCompany(text, draft);
+  if (hiring?.method === 'explicit-hiring-subject' && typeof hiring.value === 'string') {
+    return [{ name: hiring.value, role: 'Hiring organization', evidence: hiring.evidence[0] ?? '', sourceUrl: draft.originalUrl }];
+  }
   if (draft.companyName) {
     const clean = cleanName(draft.companyName);
     if (clean) {
@@ -165,7 +170,7 @@ export async function importLinkedInCompanies(draft: OpportunityDraft, candidate
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
         const hostName = parsed.hostname.replace(/^www\./, '').split('.')[0] ?? '';
         const normalizedHost = hostName.toLocaleLowerCase().replace(/[^a-z0-9]+/g, '');
-        return normalizedHost === normalizedName || normalizedName.includes(normalizedHost) || normalizedHost.includes(normalizedName)
+        return normalizedHost === normalizedName
           ? parsed.href : undefined;
       } catch { return undefined; }
     }).find(Boolean);
@@ -176,7 +181,11 @@ export async function importLinkedInCompanies(draft: OpportunityDraft, candidate
         body: JSON.stringify({
           name: candidate.name,
           source_url: sourceUrl,
-          excerpt,
+          excerpt: candidate.role === 'Hiring organization' ? draft.text.slice(0, 4000) : excerpt,
+          captured_author: draft.authorName && (candidate.role === 'Hiring organization' || draft.linkedInAuthor?.employer?.toLowerCase() === candidate.name.toLowerCase()) && draft.originalUrl
+            ? { name: draft.authorName, headline: draft.linkedInAuthor?.headline,
+              profile: draft.linkedInAuthor?.originalProfileVerified ? draft.authorProfileUrl : undefined,
+              employer: draft.linkedInAuthor?.employer } : undefined,
           published: draft.publishedAt?.slice(0, 10),
           company_status: category,
           website,

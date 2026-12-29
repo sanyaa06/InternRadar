@@ -23,7 +23,7 @@ interface Project {
 type Profile = Record<Terms, string[]> & {
   research_excerpt: string; employment: string; education: string; remote: string; company_size: number | null; projects: Project[];
 };
-interface ProfileResponse { profile: Profile; excerpt_hash: string }
+interface ProfileResponse { research_sections?: Record<string, string>; profile: Profile; excerpt_hash: string }
 interface Provider { provider: 'gemini' | 'groq'; model: string; configured: boolean; free_only_confirmed: boolean; available: boolean }
 interface Usage {
   requests: number; completed: number; failed: number; rate_limited: number; cache_hits: number;
@@ -38,7 +38,7 @@ export interface ResearchReport {
   request_count: number; usage: Record<string, number>; warnings: string[];
   rejections?: Record<string, number>; source_collection?: string; source_mode?: 'stored' | 'web';
   company_website?: string; source_cache_hits?: number;
-  grounding?: { credits: number; queries: { query: string; status: string }[]; website_evidence?: { url: string; corroboration?: string } };
+  grounding?: { credits?: number; queries?: { query: string; status: string }[]; website_evidence?: { url: string; corroboration?: string } };
   items: { section: string; text: string; kind: string; refs: string[] }[];
   people: { name: string; role: string; reason: string; ref: string }[];
   evidence: { id: string; quote: string; url: string; fields: string[]; source_kind?: string; dates?: string[]; retrieved?: string }[];
@@ -149,12 +149,16 @@ export function CompanyResearch({ companyId, onComplete }: { companyId: string; 
   const [mode, setMode] = useState<'quick' | 'deep'>('quick');
   const [provider, setProvider] = useState('auto');
   const [share, setShare] = useState(false);
+  const [profileFields, setProfileFields] = useState<string[]>([]);
   const [sourceMode, setSourceMode] = useState<'stored' | 'web'>('stored');
   const [deepLimit, setDeepLimit] = useState<number>();
   const [profileVersion, setProfileVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [cache, setCache] = useState('');
+  const sections = Object.entries(profile?.research_sections ?? {});
+  const selectedExcerpt = sections.filter(([key]) => profileFields.includes(key)).map(([, value]) => value).join('\n');
+  const excerpt = sections.length ? selectedExcerpt : profile?.profile.research_excerpt ?? '';
   const current = state.current;
   useEffect(() => {
     let mounted = true;
@@ -186,8 +190,12 @@ export function CompanyResearch({ companyId, onComplete }: { companyId: string; 
   async function run(refresh: boolean) {
     setBusy(true); setError('');
     try {
+      const hash = share && sections.length ? Array.from(new Uint8Array(await crypto.subtle.digest(
+        'SHA-256', new TextEncoder().encode(JSON.stringify([excerpt]))
+      )), byte => byte.toString(16).padStart(2, '0')).join('') : profile?.excerpt_hash;
       const response = await request<{ report: ResearchReport; cache: string }>(`/discovery/companies/${companyId}/research`, 'POST', {
-        mode, provider, refresh, share_profile: share, expected_profile_hash: share ? profile?.excerpt_hash : undefined,
+        mode, provider, refresh, share_profile: share, expected_profile_hash: share ? hash : undefined,
+        profile_fields: share && sections.length ? profileFields : undefined,
         source_mode: sourceMode, search_limit: sourceMode === 'web' ? searchLimit : undefined,
       });
       setCache(response.cache);
@@ -222,17 +230,23 @@ export function CompanyResearch({ companyId, onComplete }: { companyId: string; 
     {!providers.some(item => item.available) && <p>Configure a free-only research provider to generate a new report.</p>}
     <div className="tracker-filters">
       <label>Mode<select value={mode} onChange={event => setMode(event.target.value as typeof mode)}><option value="quick">Quick</option><option value="deep">Deep</option></select></label>
-      <label>Provider<select value={provider} onChange={event => setProvider(event.target.value)}><option value="auto">Automatic</option>
+      <label>Provider<select value={provider} onChange={event => (setProvider(event.target.value), setShare(false))}><option value="auto">Automatic</option>
         {providers.map(item => <option key={item.provider} value={item.provider} disabled={!item.available}>{item.provider}</option>)}</select></label>
     </div>
     {profile && <p>{profile.profile.projects.length || profile.profile.employment || profile.profile.education ||
       TERMS.some(([key]) => profile.profile[key].length) || profile.profile.research_excerpt
       ? 'Technical profile saved.' : 'No technical profile configured.'} {share ? 'Personalized research approved for the excerpt below.' : 'General research. Your profile will stay local.'}</p>}
-    {profile?.profile.research_excerpt.trim() && <details><summary>Review optional profile excerpt</summary>
-      <blockquote>{profile.profile.research_excerpt}</blockquote>
-      <label><input type="checkbox" checked={share} onChange={event => setShare(event.target.checked)} /> Share this excerpt with the research provider</label>
+    {(sections.length > 0 || !!profile?.profile.research_excerpt.trim()) && <details><summary>Review optional career excerpt</summary>
+      {sections.map(([key]) => <label key={key}><input type="checkbox" checked={profileFields.includes(key)}
+        onChange={event => {
+          setShare(false);
+          setProfileFields(previous => event.target.checked ? [...previous, key] : previous.filter(field => field !== key));
+        }} />{key}</label>)}
+      {excerpt && <blockquote style={{ whiteSpace: 'pre-wrap' }}>{excerpt}</blockquote>}
+      {sections.length > 0 && provider === 'auto' && <p>Select Gemini or Groq to approve sharing with that provider.</p>}
+      <label><input type="checkbox" disabled={!excerpt || (sections.length > 0 && provider === 'auto')}
+        checked={share} onChange={event => setShare(event.target.checked)} /> Share this exact excerpt with {provider === 'auto' ? 'the research provider' : provider}</label>
     </details>}
-    {profile && !profile.profile.research_excerpt.trim() && <p>Save a research excerpt in Technical profile to opt into personalized research.</p>}
     <div className="tracker-actions">
       <button type="button" className="primary-button" disabled={busy || current?.status === 'running' || !allowed} onClick={() => void run(false)}>AI Research</button>
       {report && <button type="button" className="secondary-button" disabled={busy || current?.status === 'running' || !allowed} onClick={() => void run(true)}>Refresh research</button>}
@@ -243,24 +257,32 @@ export function CompanyResearch({ companyId, onComplete }: { companyId: string; 
       <ul>{discardReasons.map(([reason, count]) => <li key={reason}>{reason} · {count}</li>)}</ul>
     </details>}
     {report && <div>
-      <p>{report.provider} · {report.model} · {new Date(report.updated).toLocaleString()} · {report.scope}</p>
-      {report.grounding && <p>Original run · {report.grounding.credits} Tavily credits · {report.source_cache_hits ?? 0} source cache hits</p>}
+
       {report.company_website && <p><a href={report.company_website} target="_blank" rel="noreferrer">Official company website</a>
         {report.grounding?.website_evidence?.corroboration && <> · <a href={report.grounding.website_evidence.corroboration} target="_blank" rel="noreferrer">Identity evidence</a></>}
       </p>}
-      {!!report.grounding?.queries.length && <details><summary>Public searches</summary>
+      {!!report.grounding?.queries?.length && <details><summary>Public searches</summary>
         <ul>{report.grounding.queries.map(item => <li key={item.query}>{item.query} · {item.status}</li>)}</ul>
       </details>}
       <p>{report.source_collection ?? 'Stored evidence only'} · {report.profile_shared ? 'Approved profile excerpt shared' : 'General research without a profile excerpt'}</p>
       {report.stale && <p>Source evidence or the shared profile excerpt has changed. Refresh to update this report.</p>}
-      <p>{report.evidence.length} supplied evidence excerpts · {report.request_count} attempts · {report.usage.input ?? 'unreported'} input tokens · {report.usage.output ?? 'unreported'} output tokens · {report.usage.reasoning ?? 'unreported'} reasoning tokens</p>
+      <details><summary>Research run diagnostics</summary>
+        <p>{report.provider} · {report.model} · {new Date(report.updated).toLocaleString()} · {report.scope}</p>
+        <p>{report.request_count} AI attempts · {report.grounding?.credits ?? 0} Tavily credits · {report.source_cache_hits ?? 0} cache hits</p>
+        <p>{report.usage.input ?? 'Unreported'} input tokens · {report.usage.output ?? 'Unreported'} output tokens</p>
+      </details>
       {Object.entries(labels).map(([section, label]) => {
         const items = report.items.filter(item => item.section === section);
         return items.length > 0 && <section key={section}><h4>{label}</h4>
           {items.map((item, i) => <p key={i}>{item.kind === 'inference' && <strong>Inference · </strong>}{item.text} {item.refs.length > 0 && <small>[{item.refs.join(', ')}]</small>}</p>)}
         </section>;
       })}
-      {!report.items.some(item => item.section === 'hiring_evidence') && <p>No validated hiring evidence in the supplied sources.</p>}
+      {report.evidence.some(item => item.source_kind === 'Captured hiring post') ? <section>
+        <h4>Captured hiring signals</h4>
+        <p>These posts document hiring claims. Current vacancy status has not been independently verified.</p>
+        {[...new Set(report.evidence.filter(item => item.source_kind === 'Captured hiring post').map(item => item.url))]
+          .map(url => <p key={url}><a href={url} target="_blank" rel="noreferrer">Open captured hiring source</a></p>)}
+      </section> : !report.items.some(item => item.section === 'hiring_evidence') && <p>No sourced hiring signal in this report.</p>}
       {report.people.length > 0 && <section><h4>Publicly sourced people</h4>{report.people.map(item =>
         <p key={`${item.name}-${item.role}`}>{item.name} · {item.role} · {item.reason} [{item.ref}]</p>)}</section>}
       <details><summary>Research evidence</summary>{report.evidence.map(item => <div key={item.id}>

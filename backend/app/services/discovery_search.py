@@ -1,9 +1,10 @@
 """Search-run candidates, provider accounting and persistent relevance snapshots."""
 import asyncio
+import re
 from dataclasses import asdict, replace
 from urllib.parse import urlsplit
 
-from app.services.company_evidence import discovery_excerpt
+from app.services.company_evidence import LISTICLE, discovery_excerpt, hostname
 from app.services.discovery import digest, now
 from app.services.discovery_documents import extract_document
 from app.services.discovery_intent import (
@@ -12,6 +13,17 @@ from app.services.discovery_intent import (
 from app.services.discovery_sources import Candidate
 from app.services.discovery_web import ProviderError, SearchHit, configured_providers
 from app.services.research_profile import vector
+
+
+def radar_source_priority(result, known):
+    title = result.get("title") or ""
+    if LISTICLE.search(title):
+        return 2
+    url = result["url"]
+    if (("domain", hostname(url)) in known or
+            re.search(r"\b(?:raises|raised|funding announcement|portfolio|cohort|technical report)\b", title, re.I)):
+        return 0
+    return 1
 
 
 def query_limit(query, mode_limit, budget):
@@ -130,15 +142,23 @@ def search_result_view(company, result, intent):
                      "search_rank": search_rank(best["score"], company, result.get("search_published"), intent)}
 
 
-async def web_batches(store, run, search, options, preferences, limits, channels, *, variants_cap, catalog=()):
+def restricted_publisher(url):
+    host = urlsplit(url).hostname or ""
+    return any(host == publisher or host.endswith("." + publisher)
+               for publisher in ("entrackr.com", "inc42.com", "yourstory.com", "linkedin.com", "wellfound.com", "ycombinator.com", "workatastartup.com"))
+
+
+async def web_batches(store, run, search, options, preferences, limits, channels, *, variants_cap, catalog=(), radar_budget=None, disabled_sources=()):
     providers = configured_providers()
-    if "search" not in channels or not variants_cap:
+    if radar_budget is not None:
+        providers = {"tavily": providers["tavily"]}
+    if ("search" not in channels and radar_budget is None) or not variants_cap:
         run["coverage_notes"] = ["General web search was skipped because the search channel or query budget is off."]
         if not channels:
             run["coverage_notes"].append("Only saved library evidence was evaluated.")
         return {}
     intent = search["intent"]
-    variants = search["variants"][:variants_cap]
+    variants = run.get("radar_web_queries", search["variants"])[:variants_cap]
     cap = min(limits.documents, preferences.candidates_per_query)
     # Resolve official hosts and unique names against existing company evidence.
     known = {}
@@ -162,8 +182,9 @@ async def web_batches(store, run, search, options, preferences, limits, channels
             known.setdefault(key, company)
     for key in ambiguous:
         known.pop(key, None)
+    providers = {name: provider for name, provider in providers.items() if name not in disabled_sources}
     run["coverage_notes"] = []
-    if providers["tavily"] is None:
+    if not providers.get("tavily"):
         run["coverage_notes"].append("General web search unavailable. Configure a confirmed free-only Tavily key or import sourced companies.")
     batches = {}
     deadline = asyncio.get_running_loop().time() + 65
@@ -191,11 +212,15 @@ async def web_batches(store, run, search, options, preferences, limits, channels
         for query in queries:
             key = digest(EXPANSION_VERSION, source, provider.version, normalize(query),
                          search["normalized"], repr(intent), str(cap), "offset=0")
-            stamp, cached = (None, None) if options and options.refresh else store.cache_snapshot(key, preferences.cache_hours)
+            stamp, cached = (None, None) if (options and options.refresh) or (source == "tavily" and run.get("radar_fresh_web")) else store.cache_snapshot(key, preferences.cache_hours)
             status = "cached" if cached is not None else "executed"
             if cached is None:
                 if quota_block:
                     store.record_query(run["id"], query, source, quota_block, [{"error": "Skipped after provider failure."}])
+                    continue
+                if source == "tavily" and radar_budget is not None and not radar_budget[0]():
+                    quota_block = "daily-radar-budget"
+                    store.record_query(run["id"], query, source, quota_block, [])
                     continue
                 daily, monthly = ((preferences.web_daily_budget, preferences.web_monthly_budget)
                                   if source == "tavily" else (12, 200))
@@ -211,11 +236,14 @@ async def web_batches(store, run, search, options, preferences, limits, channels
                             "time-budget": "Scan time budget reached. Remaining provider queries were skipped.",
                         }[block]
                         raise ProviderError(message, block)
+                    if source == "tavily" and radar_budget is not None:
+                        radar_budget[1]()
                     state["requests"] += 1
                     run["web_requests"] = run.get("web_requests", 0) + 1
                     hits = await provider.search(query, cap, limits)
                     state["successful_requests"] += 1
-                    cached = [asdict(hit) for hit in hits]
+                    cached = [asdict(hit) for hit in hits if not restricted_publisher(hit.url)]
+                    state["restricted_hits"] = state.get("restricted_hits", 0) + len(hits) - len(cached)
                     stamp = now().isoformat()
                     store.discovery_cache(key, preferences.cache_hours, cached)
                     store.record_source(source)
@@ -237,13 +265,24 @@ async def web_batches(store, run, search, options, preferences, limits, channels
                          cache="mixed" if state["requests"] and state["cache_hits"] else "cached" if status == "cached" else "live",
                          documents=state.get("documents", 0) + len(cached))
             rows = []
+            retrieval_intent = intent
+            if radar_budget is not None and source == "tavily":
+                retrieval_intent = parse_intent(query)
+                retrieval_intent = retrieval_intent | {"mandatory": {}, "exploratory": True, "radar_evidence": True}
+            if retrieval_intent.get("radar_evidence"):
+                cached = sorted(cached, key=lambda row: radar_source_priority(row, known))
             for payload in cached:
                 hit = SearchHit(**payload)
-                kind, candidates, pending, rejected_entries = extract_document(hit, intent, known)
+                if restricted_publisher(hit.url):
+                    state["restricted_hits"] = state.get("restricted_hits", 0) + 1
+                    continue
+                kind, candidates, pending, rejected_entries = extract_document(hit, retrieval_intent, known)
                 if hit.url not in classified:
                     classified.add(hit.url)
                     state["source_types"][kind] = state["source_types"].get(kind, 0) + 1
                     state["candidate_rejected"] += sum(bool(item.get("name")) for item in rejected_entries)
+                state["invalid_candidates"] = state.get("invalid_candidates", 0) + sum(
+                    item.get("reason") == "generic heading or descriptive fragment" for item in rejected_entries)
                 for row in pending:
                     reviewed.add(normalize(row["name"]))
                 reason = rejected_entries[0]["reason"] if rejected_entries else "awaiting company verification"
@@ -271,7 +310,7 @@ async def web_batches(store, run, search, options, preferences, limits, channels
                 break
         state["awaiting_verification"] = len(reviewed - {normalize(item.name) for item, _ in batches[source]})
         state["candidates"] = len(batches[source])
-        state["rejected"] = len(rejected)
+        state["rejected"] = len(rejected) + state.get("restricted_hits", 0)
         state["rejection_reasons"] = {}
         for url in rejected:
             reason = rejected[url]

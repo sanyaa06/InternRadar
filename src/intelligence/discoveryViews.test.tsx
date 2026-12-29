@@ -63,3 +63,45 @@ it('keeps the selected search results when an older request finishes later', asy
     container.remove();
   }
 });
+
+it('groups the New view by stored company classifications and sends category filters', async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const fetcher = vi.fn(async (input: string) => {
+    const url = new URL(input);
+    if (url.pathname.endsWith('/runs')) return Response.json([newRun]);
+    if (url.pathname.endsWith('/runs/new-run')) return Response.json(newRun);
+    if (url.pathname.endsWith('/search/status')) return Response.json({ providers: [] });
+    if (url.pathname.endsWith('/preferences')) return Response.json(null);
+    if (url.searchParams.has('new_run_id')) {
+      const items = [{ ...row('Company A'), category: 'Startup' }, { ...row('Company B'), category: 'Unknown' }];
+      const result = items.filter(item => !url.searchParams.has('category') || url.searchParams.get('category') === item.category);
+      return Response.json({ items: result, total: result.length, category_counts: { Startup: 1, Unknown: 1 } });
+    }
+    return Response.json([]);
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => { root.render(<Discover records={[]} onTrack={() => undefined} />); });
+    const tab = [...container.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'New');
+    expect(tab).toBeDefined();
+    await act(async () => { tab?.click(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(container.querySelector('[aria-label="Startup"]')?.textContent).toContain('Company A');
+    expect(container.querySelector('[aria-label="Unknown"]')?.textContent).toContain('Company B');
+    const select = [...container.querySelectorAll('select')].find(element => element.parentElement?.textContent?.startsWith('Company category'))!;
+    await act(async () => {
+      select.value = 'Startup';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(fetcher.mock.calls.some(([url]) => url.includes('category=Startup'))).toBe(true);
+    expect(container.querySelector('[aria-label="Unknown"]')).toBeNull();
+  } finally {
+    await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});
